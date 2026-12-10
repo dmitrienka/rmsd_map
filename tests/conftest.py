@@ -17,6 +17,7 @@ jax.config.update('jax_enable_x64', False)  # Use float32 for speed
 jax.config.update('jax_platform_name', 'cpu')  # CPU for deterministic tests
 # Several CPU devices, so the batch splitting in calculate_pairs is exercised.
 jax.config.update('jax_num_cpu_devices', 4)
+jax.devices()  # start the backend now, so the CLI's device selection can't change the count
 
 @pytest.fixture
 def test_data_dir():

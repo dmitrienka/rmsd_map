@@ -20,7 +20,7 @@ classifiers     = [
 
 dependencies = [
   "numpy",
-  "jax>=0.4.20",
+  "jax>=0.8.0",  # jax_num_cpu_devices (0.5) and jax.enable_x64 (0.8)
   "polars",
   "rdkit",
   "umap-learn",
