@@ -20,7 +20,7 @@ def distance_matrix_stream(coords,
     AB = AB - AB.mean(axis=1, keepdims=True)
     M , N, _ = AB.shape
     T = M * (M-1) // 2
-    pairs = triu_gen_batched(M, 1, batch_size)
+    pairs = triu_gen_batched_fast(M, 1, batch_size)
     logger = Reporter(T, report_spacing)
     for jax_dict in calculate_pairs(AB, perm_d, pairs, core, logger):
         np_dict = {k:np.asarray(v) for k,v in jax_dict.items()}
@@ -88,6 +88,31 @@ def partial_align_fragments(fragments, subset_idx, n_center=0, batch_size=4096):
             fragment = fragments[i].replace(coords = coords_new)
             fragments_aligned[i] = fragment
     return fragments_aligned
+
+def triu_gen_batched_fast(M, k, batch_size):
+    """Index pairs (i, j) of the upper triangle j >= i + k of an M x M matrix,
+    row-major, in batches of `batch_size` (the last one may be shorter).
+
+    Same output as `triu_gen_batched`, but each batch is built with vectorized
+    NumPy: a batch is a contiguous range of flat triangle indices, mapped back
+    to (i, j) through the row start offsets. Memory is O(M + batch_size); the
+    full triangle is never materialized. Arithmetic is int64, so it is exact
+    for any M whose triangle fits in int64.
+    """
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    if k < 0:
+        raise ValueError("k must be non-negative")
+    n_rows = max(M - k, 0)  # rows that have at least one element
+    row_len = np.arange(M - k, M - k - n_rows, -1, dtype=np.int64)
+    row_start = np.zeros(n_rows + 1, dtype=np.int64)
+    np.cumsum(row_len, out=row_start[1:])
+    T = int(row_start[-1])
+    for start in range(0, T, batch_size):
+        t = np.arange(start, min(start + batch_size, T), dtype=np.int64)
+        i = np.searchsorted(row_start, t, side="right") - 1
+        j = t - row_start[i] + i + k
+        yield (jnp.asarray(i, dtype=jnp.int32), jnp.asarray(j, dtype=jnp.int32))
 
 def triu_gen_batched(M, k, batch_size):
     rows = []
