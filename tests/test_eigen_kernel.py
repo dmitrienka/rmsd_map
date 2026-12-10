@@ -65,6 +65,17 @@ def make_pairs(rng, kind, n=500, n_atoms=12, scale=1.5):
         B = rotate(Rot, A + 1e-2 * rng.normal(size=A.shape))
     elif kind == "mirror":
         B = rotate(Rot, A * [1, 1, -1])
+    elif kind == "collinear":
+        # Exactly collinear atoms (rank-1 R), different lengths in A and B.
+        x = np.linspace(-3, 3, n_atoms)
+        line = np.c_[x, 0 * x, 0 * x]
+        A = rotate(random_rotations(rng, n), np.repeat(line[None], n, 0))
+        B = rotate(Rot, np.repeat(line[None] * [1.05, 1, 1], n, 0))
+    elif kind == "carboxyl":
+        # C–C(=O)O: 4 nearly coplanar atoms, as in the .cor test data.
+        shape = np.array([[-1.5, 0, 0], [0, 0, 0], [0.62, 1.08, 0], [0.62, -1.08, 0]])
+        A = shape + 1e-2 * rng.normal(size=(n,) + shape.shape)
+        B = rotate(Rot, shape + 1e-2 * rng.normal(size=A.shape))
     elif kind in ("benzene", "linear"):
         # Symmetric shapes: repeated singular values of R (λ₁ ≈ λ₂, or λ₂ ≈ λ₃ ≈ 0).
         if kind == "benzene":
@@ -217,7 +228,7 @@ class TestKernelKnownAnswers:
 # that each tolerance is reachable in that precision.
 
 KINDS = ["random", "near-1e-2", "near-1e-4", "near-0", "planar", "mirror",
-         "benzene", "linear"]
+         "benzene", "linear", "collinear", "carboxyl"]
 KERNELS = {
     "eigen_improp": (eigen_rmsd_improp, False),
     "eigen_proper": (eigen_rmsd_proper, True),
