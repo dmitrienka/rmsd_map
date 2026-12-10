@@ -133,7 +133,7 @@ def test_f64_requires_x64(ragged):
 
 def test_f64(ragged):
     with jax.enable_x64(True):
-        dist, idx = knn.knn_arrays(ragged, PERMS3, 10, tile=64, perm_chunk=2,
+        dist, _ = knn.knn_arrays(ragged, PERMS3, 10, tile=64, perm_chunk=2,
                                    dtype=np.float64)
         mat = dense_matrix(ragged, PERMS3, kernel="svd", dtype=np.float64)
     assert dist.dtype == np.float64

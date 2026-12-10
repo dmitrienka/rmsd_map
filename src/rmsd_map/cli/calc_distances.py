@@ -39,10 +39,10 @@ def select_devices(n):
 
 
 def package_version():
+    from importlib.metadata import PackageNotFoundError, version
     try:
-        from importlib.metadata import version
         return version("rmsd_map")
-    except Exception:
+    except PackageNotFoundError:
         return None
 
 
