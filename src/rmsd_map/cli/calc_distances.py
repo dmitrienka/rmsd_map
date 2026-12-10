@@ -3,6 +3,7 @@
 from datetime import datetime
 import numpy as np
 import argparse
+import jax
 from pathlib import Path
 
 from rmsd_map.mol_io.cor_reader import read_cor_file
@@ -22,6 +23,13 @@ def main():
                         help='Batch size for calculations (default: 200000)')
     parser.add_argument('-r', '--report-interval', type=int, default=5,
                         help='Progress reporting interval (default: 5)')
+    parser.add_argument('-k', '--kernel', choices=list(ppl.RMSD_KERNELS), default='svd',
+                        help='RMSD kernel: svd (Kabsch), eigen (closed-form eigenvalues, '
+                             'as accurate as svd and faster) or eigen-simple (fastest form, '
+                             'inaccurate for planar, symmetric and linear fragments) '
+                             '(default: svd)')
+    parser.add_argument('--precision', choices=['f32', 'f64'], default='f32',
+                        help='Floating-point precision of the calculation (default: f32)')
     args = parser.parse_args()
 
     print(f"{now()}: Reading and preparing data")
@@ -32,11 +40,16 @@ def main():
     perms = fragments[0].perms()
 
     print(f"Set up a calculation with {NFrags} fragments, {perms.shape[1]} atoms and {perms.shape[0]} symmetries")
+    rotations = "proper rotations only" if args.proper_only else "proper and improper rotations"
+    print(f"Kernel: {args.kernel}, precision: {args.precision}, {rotations}")
     print(f"{now()}: Starting distance calculations")
 
-    print(args.proper_only)
-
-    mat, df = ppl.distance_matrix_fragments(fragments, args.batch_size, args.report_interval, allow_improper = not(args.proper_only) )
+    f64 = args.precision == 'f64'
+    with jax.enable_x64(f64):
+        mat, df = ppl.distance_matrix_fragments(fragments, args.batch_size, args.report_interval,
+                                                allow_improper = not(args.proper_only),
+                                                kernel = args.kernel,
+                                                dtype = np.float64 if f64 else np.float32)
 
     print(f"Saving data")
     print(f"{now()}: Saving DataFrame")
