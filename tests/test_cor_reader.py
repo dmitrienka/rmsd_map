@@ -2,7 +2,7 @@
 
 import pytest
 import numpy as np
-from mol_io.cor_reader import read_cor_file, extract_element, Fragment
+from rmsd_map.mol_io.cor_reader import read_cor_file, extract_element, Fragment
 
 class TestElementExtraction:
     """Test element symbol extraction from atom names"""

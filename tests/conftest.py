@@ -10,7 +10,7 @@ import sys
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from mol_io.cor_reader import Fragment
+from rmsd_map.mol_io.cor_reader import Fragment
 
 # Configure JAX for testing
 jax.config.update('jax_enable_x64', False)  # Use float32 for speed
