@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 import polars as pl
 from rmsd_map.mol_io.fragment import Fragment
-from rmsd_map.rmsd.kabsch_jax import calculate_pairs, kabsch_full_proper, kabsch_full_improp, kabsch_rmsd_improp, Reporter
+from rmsd_map.rmsd.kabsch_jax import calculate_pairs, kabsch_full_proper, kabsch_full_improp, kabsch_rmsd_improp, kabsch_rmsd_proper, Reporter
 
 def distance_matrix_stream(coords,
                            perm,
@@ -14,7 +14,7 @@ def distance_matrix_stream(coords,
     if allow_improper:
         core = kabsch_rmsd_improp
     else:
-        core = kabsch_full_proper
+        core = kabsch_rmsd_proper
     AB = jax.device_put(coords) # AB: (M, N, 3)
     perm_d  = jax.device_put(perm)
     AB = AB - AB.mean(axis=1, keepdims=True)

@@ -45,6 +45,29 @@ def kabsch_rmsd_improp(A, # (B, N, 3), B - batch size, N - number of atoms
 
 
 @jax.jit
+def kabsch_rmsd_proper(A, # (B, N, 3), B - batch size, N - number of atoms
+                       B, # (B, N, 3)
+                       perms, # (P, N)
+                       A_sq_sum = None, # (B,)
+                       B_sq_sum = None): # (B,)
+    """RMSD over proper rotations only; RMSD-only counterpart of kabsch_full_proper."""
+    N = A.shape[1]
+    if A_sq_sum is None:
+        A_sq_sum = jnp.sum(A**2, axis = [1,2])/N
+    if B_sq_sum is None:
+        B_sq_sum = jnp.sum(B**2, axis = [1,2])/N
+    Ap = jnp.take(A, perms, axis = 1) # Ap: (B, P, N, 3)
+    Rp = jnp.einsum("bpij,bik->bpjk", Ap, B) #Rp: (B, P, 3, 3)
+    detsigns = jnp.where(jnp.signbit(jnp.linalg.det(Rp)), -1, 1) # (B, P)
+    S = jnp.linalg.svd(Rp, compute_uv = False) #S: (B, P, 3)
+    S = S.at[:,:,2].multiply(detsigns)
+    S_term = jnp.max(jnp.sum(S, axis = 2), axis = 1) * 2 / N
+    MSD  = jnp.maximum(A_sq_sum + B_sq_sum - S_term, 0.0)
+    RMSD = jnp.sqrt(MSD)
+    return {"RMSD": RMSD}
+
+
+@jax.jit
 def kabsch_full_improp(A, # (B, N, 3)
                        B, # (B, N, 3)
                        perms, # (P, N)
@@ -62,7 +85,7 @@ def kabsch_full_improp(A, # (B, N, 3)
     best_i = jnp.argmax(permut_S_terms, axis = 1) #(B)
     best_i_2d = jnp.expand_dims(best_i, 1) # (B, 1)
     best_i_4d = jnp.expand_dims(best_i, (1,2,3)) # (B, 1, 1, 1)
-    best_perms = jnp.take_along_axis(perms, best_i_2d, axis = 0) # (B, P)
+    best_perms = jnp.take_along_axis(perms, best_i_2d, axis = 0) # (B, N)
     S_term = jnp.take_along_axis(permut_S_terms, best_i_2d, axis = 1) # (B,1)
     S_term = jnp.squeeze(S_term, axis = 1) # (B)
     MSD = jnp.maximum(A_sq_sum  + B_sq_sum - S_term, 0)
@@ -71,7 +94,7 @@ def kabsch_full_improp(A, # (B, N, 3)
     Rot = jnp.take_along_axis(Rot, best_i_4d , axis = 1) # (B, 1, 3, 3)
     Rot = jnp.squeeze(Rot, axis = 1) # (B, 3, 3)
     A_best = jnp.take_along_axis(Ap, best_i_4d, axis = 1)
-    A_best = jnp.squeeze(A_best, axis = 1) # (B, P, 3)
+    A_best = jnp.squeeze(A_best, axis = 1) # (B, N, 3)
     Trans = jnp.einsum("bji,bnj->bni", Rot, A_best) # (B, N, 3)
     return {'RMSD':RMSD, 'Permutation':best_perms, 'Rotation':Rot, 'Transformed':Trans}
 
@@ -100,7 +123,7 @@ def kabsch_full_proper(A, # (B, N, 3)
     best_i = jnp.argmax(permut_S_terms, axis = 1) #(B)
     best_i_2d = jnp.expand_dims(best_i, 1) # (B, 1)
     best_i_4d = jnp.expand_dims(best_i, (1,2,3)) # (B, 1, 1, 1)
-    best_perms = jnp.take_along_axis(perms, best_i_2d, axis = 0) # (B, P)
+    best_perms = jnp.take_along_axis(perms, best_i_2d, axis = 0) # (B, N)
     S_term = jnp.take_along_axis(permut_S_terms, best_i_2d, axis = 1) # (B,1)
     S_term = jnp.squeeze(S_term, axis = 1) # (B)
     MSD = jnp.maximum(A_sq_sum  + B_sq_sum - S_term, 0)
@@ -109,7 +132,7 @@ def kabsch_full_proper(A, # (B, N, 3)
     Rot = jnp.take_along_axis(Rot, best_i_4d , axis = 1) # (B, 1, 3, 3)
     Rot = jnp.squeeze(Rot, axis = 1) # (B, 3, 3)
     A_best = jnp.take_along_axis(Ap, best_i_4d, axis = 1)
-    A_best = jnp.squeeze(A_best, axis = 1) # (B, P, 3)
+    A_best = jnp.squeeze(A_best, axis = 1) # (B, N, 3)
     Trans = jnp.einsum("bji,bnj->bni", Rot, A_best) # (B, N, 3)
     return {'RMSD':RMSD, 'Permutation':best_perms, 'Rotation':Rot, 'Transformed':Trans}
 

@@ -15,7 +15,7 @@ from rmsd_map.rmsd.eigen_jax import (
     nuclear_norm3_simple,
     sym3_eigvals,
 )
-from rmsd_map.rmsd.kabsch_jax import kabsch_full_proper, kabsch_rmsd_improp
+from rmsd_map.rmsd.kabsch_jax import kabsch_rmsd_improp, kabsch_rmsd_proper
 
 # Absolute RMSD tolerance (Å) against a float64 ground truth. In float32 even the
 # SVD kernels only reach ~2.5e-3 Å near RMSD = 0, because MSD = A² + B² − 2Σσ/N
@@ -262,7 +262,7 @@ KERNELS = {
     "simple_improp": (eigen_rmsd_improp_simple, False),
     "simple_proper": (eigen_rmsd_proper_simple, True),
     "kabsch_improp": (kabsch_rmsd_improp, False),
-    "kabsch_proper": (kabsch_full_proper, True),
+    "kabsch_proper": (kabsch_rmsd_proper, True),
 }
 
 

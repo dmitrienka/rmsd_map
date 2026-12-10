@@ -143,7 +143,7 @@ def eigen_rmsd_proper(A,  # (B, N, 3)
                       perms,  # (P, N)
                       A_sq_sum=None,  # (B,)
                       B_sq_sum=None):  # (B,)
-    """RMSD over proper rotations only; RMSD-only counterpart of kabsch_full_proper."""
+    """RMSD over proper rotations only; drop-in for kabsch_rmsd_proper."""
     return _eigen_rmsd(A, B, perms, A_sq_sum, B_sq_sum, proper=True)
 
 
