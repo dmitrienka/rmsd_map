@@ -87,3 +87,23 @@ def test_distance_matrix_uses_rmsd_only_kernels(pairs, allow_improper, capsys):
     i, j = np.triu_indices(M, 1)
     expected = np.asarray(kernel(coords[i], coords[j], perms)["RMSD"])
     np.testing.assert_allclose(D[i, j], expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("n_dev", [1, 2, 3, 4])
+@pytest.mark.parametrize("batch_size", [1, 7, 64])
+def test_calculate_pairs_split_over_devices(pairs, n_dev, batch_size):
+    """Same results for any device count and batch size, padding included."""
+    import jax
+    from rmsd_map.rmsd.kabsch_jax import calculate_pairs
+    A, _, perms = pairs
+    coords = A[:13]
+    i, j = np.triu_indices(len(coords), 1)
+    gen = ((i[s:s + batch_size], j[s:s + batch_size]) for s in range(0, len(i), batch_size))
+    batches = list(calculate_pairs(coords, perms, gen, kabsch_full_proper,
+                                   devices=jax.devices()[:n_dev]))
+    got = {k: np.concatenate([b[k] for b in batches]) for k in batches[0]}
+    np.testing.assert_array_equal(got["i"], i)
+    np.testing.assert_array_equal(got["j"], j)
+    ref = {k: np.asarray(v) for k, v in kabsch_full_proper(coords[i], coords[j], perms).items()}
+    for k in ref:
+        np.testing.assert_allclose(got[k], ref[k], rtol=1e-5, atol=1e-5)

@@ -88,3 +88,17 @@ def test_pipeline_refuses_f64_without_x64():
 def test_unknown_kernel_rejected(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         run_cli(tmp_path, monkeypatch, "-k", "nope")
+
+
+@pytest.mark.parametrize("devices", ["1", "3", "4"])
+def test_devices_give_same_result(tmp_path, monkeypatch, devices):
+    assert len(jax.devices()) == 4  # set in conftest.py
+    ref, _ = run_cli(tmp_path, monkeypatch, "-d", "1")
+    got, _ = run_cli(tmp_path, monkeypatch, "-d", devices, "-b", "2")  # 3 pairs: padded batches
+    np.testing.assert_allclose(got["distances"], ref["distances"], atol=1e-6)
+
+
+@pytest.mark.parametrize("devices", ["0", "5"])
+def test_devices_out_of_range_rejected(tmp_path, monkeypatch, devices):
+    with pytest.raises(SystemExit, match="devices"):
+        run_cli(tmp_path, monkeypatch, "-d", devices)
