@@ -8,8 +8,11 @@ import pytest
 
 from rmsd_map.rmsd.eigen_jax import (
     eigen_rmsd_improp,
+    eigen_rmsd_improp_simple,
     eigen_rmsd_proper,
+    eigen_rmsd_proper_simple,
     nuclear_norm3,
+    nuclear_norm3_simple,
     sym3_eigvals,
 )
 from rmsd_map.rmsd.kabsch_jax import kabsch_full_proper, kabsch_rmsd_improp
@@ -178,6 +181,30 @@ class TestNuclearNorm3:
             np.testing.assert_array_less(np.abs(got - S.sum(-1)), 1e-5 * S[:, 0])
 
 
+class TestNuclearNorm3Simple:
+    """The simple form is only expected to be accurate for well-conditioned R."""
+
+    def test_matches_svd_sum(self, rng):
+        R = rng.normal(size=(1000, 3, 3))
+        S = np.linalg.svd(R, compute_uv=False)
+        got = np.asarray(nuclear_norm3_simple(jnp.asarray(R, jnp.float32)))
+        np.testing.assert_array_less(np.abs(got - S.sum(-1)), 1e-3 * S[:, 0])
+
+    def test_proper_signs_smallest_singular_value(self, rng):
+        R = rng.normal(size=(1000, 3, 3))
+        S = np.linalg.svd(R, compute_uv=False)
+        ref = S[:, 0] + S[:, 1] + np.sign(np.linalg.det(R)) * S[:, 2]
+        got = np.asarray(nuclear_norm3_simple(jnp.asarray(R, jnp.float32), proper=True))
+        np.testing.assert_array_less(np.abs(got - ref), 1e-3 * S[:, 0])
+
+    def test_agrees_with_enhanced_in_f64(self, rng):
+        with jax.enable_x64(True):
+            R = jnp.asarray(rng.normal(size=(1000, 3, 3)))
+            for proper in (False, True):
+                np.testing.assert_allclose(np.asarray(nuclear_norm3_simple(R, proper)),
+                                           np.asarray(nuclear_norm3(R, proper)), rtol=1e-6)
+
+
 # ------------------------------------------------------ RMSD kernels: exact
 
 class TestKernelKnownAnswers:
@@ -232,14 +259,31 @@ KINDS = ["random", "near-1e-2", "near-1e-4", "near-0", "planar", "mirror",
 KERNELS = {
     "eigen_improp": (eigen_rmsd_improp, False),
     "eigen_proper": (eigen_rmsd_proper, True),
+    "simple_improp": (eigen_rmsd_improp_simple, False),
+    "simple_proper": (eigen_rmsd_proper_simple, True),
     "kabsch_improp": (kabsch_rmsd_improp, False),
     "kabsch_proper": (kabsch_full_proper, True),
 }
 
 
+# Cases where the simple Σ√λᵢ kernels are known to miss the tolerance.
+SIMPLE_INACCURATE = {
+    "f32": {"planar", "benzene", "collinear", "carboxyl"},
+    "f64": {"planar", "benzene", "linear", "collinear"},
+}
+
+
+def mark_known_inaccurate(request, precision, kind, kernel):
+    if kernel.startswith("simple") and kind in SIMPLE_INACCURATE[precision]:
+        request.applymarker(pytest.mark.xfail(
+            reason="simple kernel: √λ and acos lose accuracy for this shape",
+            strict=False))
+
+
 @pytest.mark.parametrize("kernel", KERNELS)
 @pytest.mark.parametrize("kind", KINDS)
-def test_rmsd_accuracy_f32(rng, kind, kernel):
+def test_rmsd_accuracy_f32(request, rng, kind, kernel):
+    mark_known_inaccurate(request, "f32", kind, kernel)
     fn, proper = KERNELS[kernel]
     A, B = make_pairs(rng, kind)
     perms = swap01_perms(A.shape[1])
@@ -250,7 +294,8 @@ def test_rmsd_accuracy_f32(rng, kind, kernel):
 
 @pytest.mark.parametrize("kernel", KERNELS)
 @pytest.mark.parametrize("kind", KINDS)
-def test_rmsd_accuracy_f64(rng, kind, kernel):
+def test_rmsd_accuracy_f64(request, rng, kind, kernel):
+    mark_known_inaccurate(request, "f64", kind, kernel)
     fn, proper = KERNELS[kernel]
     with jax.enable_x64(True):
         A, B = make_pairs(rng, kind)

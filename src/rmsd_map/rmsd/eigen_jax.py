@@ -3,13 +3,19 @@
 
 For a cross-covariance matrix R = AᵀB (3x3), the optimal superposition term is
 the nuclear norm ‖R‖_* = Σ σᵢ, where σᵢ² are the eigenvalues of the symmetric
-PSD matrix C = RᵀR. The largest eigenvalue comes from the closed-form
-(trigonometric) solution of the characteristic cubic, and the other two
-singular values from invariants of R (see nuclear_norm3), so no iterative SVD
-is needed.
+PSD matrix C = RᵀR. Its eigenvalues have a closed form (the trigonometric
+solution of the characteristic cubic), so no iterative SVD is needed.
 
 For proper rotations only, the smallest singular value is taken with the sign
 of det R: σ₁ + σ₂ + sign(det R)·σ₃.
+
+Two variants:
+  * simple   (nuclear_norm3_simple, eigen_rmsd_*_simple): Σ√λᵢ with all three
+    eigenvalues from the cubic. Fewest operations, but loses accuracy for
+    planar, highly symmetric and linear fragments.
+  * enhanced (nuclear_norm3, eigen_rmsd_improp/proper): only λ₁ from the
+    cubic, σ₂ ± σ₃ from invariants of R. As accurate as the SVD kernels.
+See benchmarks/kernels.py for measured accuracy and speed.
 """
 
 import jax
@@ -43,6 +49,22 @@ def sym3_eigvals(C):
     l3 = q + 2 * p * jnp.cos(phi + 2 * jnp.pi / 3)
     l2 = 3 * q - l1 - l3
     return jnp.stack([l1, l2, l3], axis=-1)
+
+
+def nuclear_norm3_simple(R, proper=False):
+    """‖R‖_* = Σ√λᵢ(RᵀR) with all eigenvalues from the cubic; σ₃ signed by det R
+    when proper=True.
+
+    Taking σ = √λ loses half the digits of small singular values (planar
+    fragments), and the acos step loses accuracy at repeated eigenvalues
+    (symmetric and linear fragments); see nuclear_norm3 for the accurate form.
+    """
+    C = jnp.einsum("...ji,...jk->...ik", R, R)  # RᵀR
+    sigma = jnp.sqrt(jnp.maximum(sym3_eigvals(C), 0))
+    if proper:
+        sign = jnp.where(_det3(R) < 0, -1, 1).astype(sigma.dtype)
+        return sigma[..., 0] + sigma[..., 1] + sign * sigma[..., 2]
+    return jnp.sum(sigma, axis=-1)
 
 
 def _cofactor_sq_norm(R):
@@ -92,7 +114,7 @@ def nuclear_norm3(R, proper=False):
     return jnp.where(positive, s1 + rest, 0)
 
 
-def _eigen_rmsd(A, B, perms, A_sq_sum, B_sq_sum, proper):
+def _eigen_rmsd(A, B, perms, A_sq_sum, B_sq_sum, proper, norm=nuclear_norm3):
     N = A.shape[1]
     if A_sq_sum is None:
         A_sq_sum = jnp.sum(A**2, axis=[1, 2]) / N
@@ -100,7 +122,7 @@ def _eigen_rmsd(A, B, perms, A_sq_sum, B_sq_sum, proper):
         B_sq_sum = jnp.sum(B**2, axis=[1, 2]) / N
     Ap = jnp.take(A, perms, axis=1)  # (B, P, N, 3)
     Rp = jnp.einsum("bpij,bik->bpjk", Ap, B)  # (B, P, 3, 3)
-    S_term = jnp.max(nuclear_norm3(Rp, proper), axis=1) * 2 / N  # (B,)
+    S_term = jnp.max(norm(Rp, proper), axis=1) * 2 / N  # (B,)
     MSD = jnp.maximum(A_sq_sum + B_sq_sum - S_term, 0.0)
     return {"RMSD": jnp.sqrt(MSD)}
 
@@ -123,3 +145,17 @@ def eigen_rmsd_proper(A,  # (B, N, 3)
                       B_sq_sum=None):  # (B,)
     """RMSD over proper rotations only; RMSD-only counterpart of kabsch_full_proper."""
     return _eigen_rmsd(A, B, perms, A_sq_sum, B_sq_sum, proper=True)
+
+
+@jax.jit
+def eigen_rmsd_improp_simple(A, B, perms, A_sq_sum=None, B_sq_sum=None):
+    """eigen_rmsd_improp with the simple Σ√λᵢ norm (less accurate, see module doc)."""
+    return _eigen_rmsd(A, B, perms, A_sq_sum, B_sq_sum, proper=False,
+                       norm=nuclear_norm3_simple)
+
+
+@jax.jit
+def eigen_rmsd_proper_simple(A, B, perms, A_sq_sum=None, B_sq_sum=None):
+    """eigen_rmsd_proper with the simple Σ√λᵢ norm (less accurate, see module doc)."""
+    return _eigen_rmsd(A, B, perms, A_sq_sum, B_sq_sum, proper=True,
+                       norm=nuclear_norm3_simple)
