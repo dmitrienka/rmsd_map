@@ -3,11 +3,9 @@
 
 Kernels compared (all RMSD-only, same signature as kabsch_rmsd_improp):
 
-  svd       kabsch_jax.kabsch_rmsd_improp, and for proper rotations
-            svd_rmsd_proper below: an RMSD-only version of
-            kabsch_jax.kabsch_full_proper. The library kernel also returns the
-            rotation and transformed coordinates, which would make the speed
-            comparison unfair; it is listed separately as `svd_full`.
+  svd       kabsch_jax.kabsch_rmsd_improp / kabsch_rmsd_proper.
+  svd_full  kabsch_jax.kabsch_full_proper, which also returns the rotation and
+            transformed coordinates: speed only, its RMSD equals svd proper.
   simple    eigen_jax.eigen_rmsd_*_simple: ‖R‖_* = Σ√λᵢ, all eigenvalues of
             RᵀR from the trigonometric cubic.
   enhanced  eigen_jax.eigen_rmsd_improp / eigen_rmsd_proper: λ₁ from the cubic,
@@ -98,7 +96,6 @@ import argparse
 import time
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 
 from rmsd_map.rmsd.eigen_jax import (
@@ -107,23 +104,11 @@ from rmsd_map.rmsd.eigen_jax import (
     eigen_rmsd_proper,
     eigen_rmsd_proper_simple,
 )
-from rmsd_map.rmsd.kabsch_jax import kabsch_full_proper, kabsch_rmsd_improp
-
-
-@jax.jit
-def svd_rmsd_proper(A, B, perms, A_sq_sum=None, B_sq_sum=None):
-    """RMSD-only Kabsch with proper rotations: σ₁ + σ₂ + sign(det R)·σ₃."""
-    N = A.shape[1]
-    if A_sq_sum is None:
-        A_sq_sum = jnp.sum(A**2, axis=[1, 2]) / N
-    if B_sq_sum is None:
-        B_sq_sum = jnp.sum(B**2, axis=[1, 2]) / N
-    Rp = jnp.einsum("bpij,bik->bpjk", jnp.take(A, perms, axis=1), B)
-    S = jnp.linalg.svd(Rp, compute_uv=False)
-    sign = jnp.where(jnp.linalg.det(Rp) < 0, -1, 1).astype(S.dtype)
-    norm = S[..., 0] + S[..., 1] + sign * S[..., 2]
-    MSD = jnp.maximum(A_sq_sum + B_sq_sum - jnp.max(norm, axis=1) * 2 / N, 0.0)
-    return {"RMSD": jnp.sqrt(MSD)}
+from rmsd_map.rmsd.kabsch_jax import (
+    kabsch_full_proper,
+    kabsch_rmsd_improp,
+    kabsch_rmsd_proper,
+)
 
 
 # name -> (kernel, proper)
@@ -131,7 +116,7 @@ KERNELS = {
     "svd improper": (kabsch_rmsd_improp, False),
     "simple improper": (eigen_rmsd_improp_simple, False),
     "enhanced improper": (eigen_rmsd_improp, False),
-    "svd proper": (svd_rmsd_proper, True),
+    "svd proper": (kabsch_rmsd_proper, True),
     "svd_full proper": (kabsch_full_proper, True),
     "simple proper": (eigen_rmsd_proper_simple, True),
     "enhanced proper": (eigen_rmsd_proper, True),

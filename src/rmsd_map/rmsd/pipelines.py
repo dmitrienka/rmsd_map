@@ -4,36 +4,65 @@ import jax.numpy as jnp
 import numpy as np
 import polars as pl
 from rmsd_map.mol_io.fragment import Fragment
-from rmsd_map.rmsd.kabsch_jax import calculate_pairs, kabsch_full_proper, kabsch_full_improp, kabsch_rmsd_improp, Reporter
+from rmsd_map.rmsd.kabsch_jax import calculate_pairs, kabsch_full_proper, kabsch_full_improp, kabsch_rmsd_improp, kabsch_rmsd_proper, Reporter
+from rmsd_map.rmsd.eigen_jax import eigen_rmsd_improp, eigen_rmsd_proper, eigen_rmsd_improp_simple, eigen_rmsd_proper_simple
+
+# RMSD-only kernels for distance matrices: name -> {allow_improper: kernel}.
+# See benchmarks/kernels.py for their accuracy and speed.
+RMSD_KERNELS = {
+    "svd": {True: kabsch_rmsd_improp, False: kabsch_rmsd_proper},
+    "eigen": {True: eigen_rmsd_improp, False: eigen_rmsd_proper},
+    "eigen-simple": {True: eigen_rmsd_improp_simple, False: eigen_rmsd_proper_simple},
+}
+
+
+def _check_dtype(dtype):
+    """Return dtype as np.dtype; refuse float64 when JAX would silently use float32."""
+    dtype = np.dtype(dtype)
+    if dtype not in (np.float32, np.float64):
+        raise ValueError(f"dtype must be float32 or float64, not {dtype}")
+    if jax.dtypes.canonicalize_dtype(dtype) != dtype:
+        raise ValueError("float64 requested but JAX x64 is disabled: "
+                         "wrap the call in `with jax.enable_x64(True):`")
+    return dtype
 
 def distance_matrix_stream(coords,
                            perm,
                            batch_size,
                            report_spacing,
-                           allow_improper = True):
-    if allow_improper:
-        core = kabsch_rmsd_improp
-    else:
-        core = kabsch_full_proper
-    AB = jax.device_put(coords) # AB: (M, N, 3)
+                           allow_improper = True,
+                           kernel = "svd",
+                           dtype = np.float32,
+                           devices = None):
+    """Yield {"i", "j", "RMSD"} batches over all pairs i < j.
+
+    kernel: a key of RMSD_KERNELS. dtype: float32 or float64; float64 needs
+    JAX x64 enabled, e.g. `with jax.enable_x64(True):` around the iteration.
+    devices: devices to split each batch over (default: all jax.devices()).
+    """
+    core = RMSD_KERNELS[kernel][allow_improper]
+    dtype = _check_dtype(dtype)
+    AB = jax.device_put(np.asarray(coords, dtype=dtype)) # AB: (M, N, 3)
     perm_d  = jax.device_put(perm)
     AB = AB - AB.mean(axis=1, keepdims=True)
     M , N, _ = AB.shape
     T = M * (M-1) // 2
     pairs = triu_gen_batched_fast(M, 1, batch_size)
     logger = Reporter(T, report_spacing)
-    for jax_dict in calculate_pairs(AB, perm_d, pairs, core, logger):
+    for jax_dict in calculate_pairs(AB, perm_d, pairs, core, logger, devices):
         np_dict = {k:np.asarray(v) for k,v in jax_dict.items()}
         yield np_dict
 
-def distance_matrix_fragments(fragments, batch_size, report_spacing, allow_improper = True):
+def distance_matrix_fragments(fragments, batch_size, report_spacing, allow_improper = True,
+                              kernel = "svd", dtype = np.float32, devices = None):
     NFrags = len(fragments)
     names = np.array([a.id for a in fragments])
     coords_np = np.stack([f.coords for f in fragments], axis=0)
     perms = fragments[0].perms()
     dfs = []
     mat = np.zeros((NFrags, NFrags), dtype=float)
-    for batch in distance_matrix_stream(coords_np, perms, batch_size, report_spacing, allow_improper):
+    for batch in distance_matrix_stream(coords_np, perms, batch_size, report_spacing,
+                                        allow_improper, kernel, dtype, devices):
        i = batch["i"]
        j = batch["j"]
        rmsd  = batch["RMSD"]
@@ -53,13 +82,14 @@ def align_stream(coords,
                  perm,
                  center = 0,
                  batch_size = 4096,
-                 rmsd_kernel = kabsch_full_improp):
+                 rmsd_kernel = kabsch_full_improp,
+                 devices = None):
     AB = jax.device_put(coords) # AB: (M, N, 3)
     perm_d  = jax.device_put(perm)
     AB = AB - AB.mean(axis=1, keepdims=True)
     M , _, _ = AB.shape
     pairs = align_gen_batched(M, center, batch_size)
-    for jax_dict in calculate_pairs(AB, perm_d, pairs, rmsd_kernel):
+    for jax_dict in calculate_pairs(AB, perm_d, pairs, rmsd_kernel, devices = devices):
         np_dict = {k:np.asarray(v) for k,v in jax_dict.items()}
         yield np_dict
 
