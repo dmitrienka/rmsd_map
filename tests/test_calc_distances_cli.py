@@ -102,3 +102,34 @@ def test_devices_give_same_result(tmp_path, monkeypatch, devices):
 def test_devices_out_of_range_rejected(tmp_path, monkeypatch, devices):
     with pytest.raises(SystemExit, match="devices"):
         run_cli(tmp_path, monkeypatch, "-d", devices)
+
+
+@pytest.mark.parametrize("kernel", ["svd", "eigen"])
+def test_knn_output_matches_dense(tmp_path, monkeypatch, kernel):
+    import json
+    ref, _ = run_cli(tmp_path, monkeypatch, "-k", kernel)
+    cor = tmp_path / "in.cor"
+    out = tmp_path / "knn"
+    monkeypatch.setattr(sys, "argv", ["rmsd-map-distances", str(cor), "-o", str(out),
+                                      "-k", kernel, "--knn", "2"])
+    calc_distances.main()
+    dist = np.load(f"{out}.knn_dist.npy")
+    idx = np.load(f"{out}.knn_idx.npy")
+    names = np.load(f"{out}.names.npy")
+    meta = json.loads((tmp_path / "knn.knn.json").read_text())
+    assert list(names) == list(ref["names"])
+    assert dist.shape == idx.shape == (3, 3)
+    np.testing.assert_array_equal(idx[:, 0], np.arange(3))
+    mat = ref["distances"]
+    np.testing.assert_allclose(dist, np.sort(mat, axis=1), atol=1e-5)
+    np.testing.assert_allclose(mat[np.arange(3)[:, None], idx], dist, atol=1e-5)
+    assert meta["columns"] == 3 and meta["kernel"] == kernel and meta["n_fragments"] == 3
+
+
+def test_knn_refuses_several_devices(tmp_path, monkeypatch):
+    cor = tmp_path / "in.cor"
+    cor.write_text(COR)
+    monkeypatch.setattr(sys, "argv", ["rmsd-map-distances", str(cor), "-o", str(tmp_path / "x"),
+                                      "--knn", "2", "--devices", "2"])
+    with pytest.raises(SystemExit):
+        calc_distances.main()
