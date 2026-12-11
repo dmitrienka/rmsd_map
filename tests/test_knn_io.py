@@ -61,7 +61,7 @@ def test_round_trip_and_layout(tmp_path):
 def test_timing_recorded(tmp_path):
     write(tmp_path / "a", M=5)
     timing = knn_io.load_knn(tmp_path / "a")["meta"]["timing"]
-    assert timing["pairs"] == 10
+    assert set(timing) == {"started_at", "finished_at", "wall_seconds", "first_block_seconds"}
     assert timing["wall_seconds"] >= timing["first_block_seconds"] >= 0
     assert timing["started_at"] <= timing["finished_at"]
 

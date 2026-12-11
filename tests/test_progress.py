@@ -31,7 +31,13 @@ def test_track_passes_chunks_through():
     chunks = [[1, 2], [3], [4, 5, 6]]
     assert list(track(iter(chunks), rep, len)) == chunks
     assert rep.n == 6
-    assert list(track(iter(chunks), None, len)) == chunks
+
+
+def test_disabled_bar_counts_silently(capsys):
+    with progress_bar(30, None) as bar:
+        assert list(track(iter([[1] * 10, [1] * 20]), bar, len)) == [[1] * 10, [1] * 20]
+    captured = capsys.readouterr()
+    assert captured.err == "" and captured.out == ""
 
 
 def test_update_runs_after_the_chunk_is_produced():

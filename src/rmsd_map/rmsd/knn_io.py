@@ -114,7 +114,6 @@ def write_knn_run(prefix, names, blocks, k, dtype, meta):
         os.rename(folder, final)
         folder = final
         generation = f"{gens.name}/{final.name}"
-        pairs = M * (M - 1) // 2
         record = {
             **meta,
             "run_id": run_id,
@@ -125,8 +124,6 @@ def write_knn_run(prefix, names, blocks, k, dtype, meta):
                 "finished_at": _now(),
                 "wall_seconds": round(wall, 3),
                 "first_block_seconds": None if first_block is None else round(first_block, 3),
-                "pairs": pairs,
-                "pairs_per_second": round(pairs / wall) if wall > 0 else None,
             },
         }
         tmp_manifest.write_text(json.dumps(record, indent=2) + "\n")

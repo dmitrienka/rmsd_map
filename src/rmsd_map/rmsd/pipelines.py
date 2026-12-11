@@ -71,9 +71,7 @@ def distance_matrix_fragments(fragments, batch_size, report_interval = None, all
     stream = distance_matrix_stream(coords_np, perms, batch_size,
                                     allow_improper=allow_improper, kernel=kernel,
                                     dtype=dtype, devices=devices)
-    bar = (None if report_interval is None
-           else progress_bar(NFrags * (NFrags - 1) // 2, report_interval))
-    try:
+    with progress_bar(NFrags * (NFrags - 1) // 2, report_interval) as bar:
         for batch in track(stream, bar, lambda b: len(b["i"])):
             i = batch["i"]
             j = batch["j"]
@@ -81,9 +79,6 @@ def distance_matrix_fragments(fragments, batch_size, report_interval = None, all
             mat[i, j] = rmsd
             mat[j, i] = rmsd
             dfs.append(pl.DataFrame({'ID_A': names[i], 'ID_B': names[j], 'Dist': rmsd}))
-    finally:
-        if bar is not None:
-            bar.close()
     df = pl.concat(dfs, how="vertical")
     return (mat, df)
 

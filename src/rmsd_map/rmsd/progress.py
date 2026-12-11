@@ -17,17 +17,20 @@ from tqdm import tqdm
 
 
 def progress_bar(total, interval=5.0, *, unit="pair", **kwargs):
-    """A tqdm bar for `total` units, redrawn at most every `interval` seconds."""
+    """A tqdm bar for `total` units, redrawn at most every `interval` seconds.
+
+    interval=None gives a disabled bar: same interface, no output.
+    """
+    if interval is None:
+        return tqdm(total=total, disable=True)
     return tqdm(total=total, unit=unit, unit_scale=True, mininterval=interval, **kwargs)
 
 
 def track(stream, bar, count):
     """Yield the chunks of `stream`, adding count(chunk) to `bar` for each.
 
-    bar: anything with update(n), e.g. progress_bar(...); None passes the
-    stream through.
+    bar: anything with update(n), e.g. progress_bar(...).
     """
     for chunk in stream:
-        if bar is not None:
-            bar.update(count(chunk))
+        bar.update(count(chunk))
         yield chunk

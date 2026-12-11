@@ -128,7 +128,7 @@ def test_knn_output_matches_dense(tmp_path, monkeypatch, kernel):
     assert meta["plan"]["columns"] == 3 and meta["kernel"] == kernel
     assert meta["plan"]["n_fragments"] == 3
     timing = meta["timing"]
-    assert timing["pairs"] == 3 and timing["wall_seconds"] >= timing["first_block_seconds"] >= 0
+    assert meta["plan"]["n_pairs"] == 3 and timing["wall_seconds"] >= timing["first_block_seconds"] >= 0
 
 
 def test_knn_manifest_records_effective_tiling(tmp_path, monkeypatch):
