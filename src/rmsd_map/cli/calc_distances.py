@@ -12,7 +12,7 @@ from pathlib import Path
 from rmsd_map.mol_io.cor_reader import read_cor_file
 from rmsd_map.rmsd import pipelines as ppl
 from rmsd_map.rmsd import knn
-from rmsd_map.rmsd.kabsch_jax import Reporter
+from rmsd_map.rmsd.progress import Reporter, track
 
 def now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -60,13 +60,12 @@ def write_knn(args, fragments, perms, device, dtype):
     idx = np.lib.format.open_memmap(f"{out}.knn_idx.npy", mode="w+", dtype=np.int32, shape=(M, k))
     np.save(f"{out}.names.npy", np.array([f.id for f in fragments]))
     b = knn.tile_size(M, args.tile_size)
-    # One report per finished block row: there are only ceil(M / tile) of them.
-    logger = Reporter(M * (M - 1) // 2, 1)
-    for start, d, i in knn.knn_stream(coords, perms, k,
-                                      allow_improper=not args.proper_only,
-                                      kernel=args.kernel, dtype=dtype, tile=args.tile_size,
-                                      perm_chunk=args.perm_chunk, device=device,
-                                      logger=logger):
+    stream = knn.knn_stream(coords, perms, k,
+                            allow_improper=not args.proper_only,
+                            kernel=args.kernel, dtype=dtype, tile=args.tile_size,
+                            perm_chunk=args.perm_chunk, device=device)
+    reporter = Reporter(M * (M - 1) // 2, args.report_interval)
+    for start, d, i in track(stream, reporter, lambda c: knn.block_pairs(M, c[0], len(c[1]))):
         dist[start:start + len(d)] = d
         idx[start:start + len(i)] = i
     dist.flush()
@@ -104,9 +103,8 @@ def main():
                         help='Don\'t allow improper rotations in overlap'),
     parser.add_argument('-b', '--batch-size', type=int, default=200000,
                         help='Batch size for calculations (default: 200000)')
-    parser.add_argument('-r', '--report-interval', type=int, default=5,
-                        help='Progress reporting interval in batches (default: 5); '
-                             'with --knn, every block row is reported')
+    parser.add_argument('-r', '--report-interval', type=float, default=5,
+                        help='Print progress at most every this many seconds (default: 5)')
     parser.add_argument('-k', '--kernel', choices=list(ppl.RMSD_KERNELS), default='svd',
                         help='RMSD kernel: svd (Kabsch), eigen (closed-form eigenvalues, '
                              'as accurate as svd and faster) or eigen-simple (sum of sqrt eigenvalues; '

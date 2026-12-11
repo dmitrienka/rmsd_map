@@ -82,7 +82,7 @@ def test_pipeline_refuses_f64_without_x64():
     coords = np.zeros((3, 4, 3))
     perms = np.arange(4, dtype=np.int32)[None]
     with pytest.raises(ValueError, match="x64"):
-        next(pipelines.distance_matrix_stream(coords, perms, 10, 100, dtype=np.float64))
+        next(pipelines.distance_matrix_stream(coords, perms, 10, dtype=np.float64))
 
 
 def test_unknown_kernel_rejected(tmp_path, monkeypatch):

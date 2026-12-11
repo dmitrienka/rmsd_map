@@ -26,8 +26,8 @@ def dense_matrix(X, perms, allow_improper=True, kernel="svd", dtype=np.float32):
     """Full M x M RMSD matrix from the existing pair pipeline."""
     M = len(X)
     mat = np.zeros((M, M), dtype=np.float64)
-    for batch in distance_matrix_stream(X, perms, 50_000, 10**9, allow_improper,
-                                        kernel, dtype):
+    for batch in distance_matrix_stream(X, perms, 50_000, allow_improper=allow_improper,
+                                        kernel=kernel, dtype=dtype):
         mat[batch["i"], batch["j"]] = batch["RMSD"]
         mat[batch["j"], batch["i"]] = batch["RMSD"]
     return mat
@@ -144,20 +144,10 @@ def test_norms_match_pipeline_kernels():
     assert set(knn.NORMS) == set(RMSD_KERNELS)
 
 
-def test_progress_counts_pairs():
-    class Log:
-        def __init__(self):
-            self.calls = []
-
-        def log(self, batches, distances):
-            self.calls.append((batches, distances))
-
-    rng = np.random.default_rng(5)
-    M, b = 203, 56
-    X = random_fragments(rng, M)
-    log = Log()
-    starts = [s for s, _, _ in knn.knn_stream(X, PERMS3, 4, tile=b, logger=log)]
-    rows_done = [min(s + b, M) for s in starts]
-    pairs = [sum(M - 1 - r for r in range(n)) for n in rows_done]
-    assert log.calls == list(zip(range(1, len(starts) + 1), pairs))
-    assert log.calls[-1][1] == M * (M - 1) // 2
+def test_block_pairs_cover_all_pairs(ragged):
+    M = len(ragged)
+    counts = [knn.block_pairs(M, start, len(d))
+              for start, d, _ in knn.knn_stream(ragged, PERMS3, 4, tile=64)]
+    starts = range(0, M, 64)
+    assert counts == [sum(M - 1 - r for r in range(s, min(s + 64, M))) for s in starts]
+    assert sum(counts) == M * (M - 1) // 2

@@ -132,8 +132,7 @@ def knn_stream(coords, perms, k, *,
                dtype=np.float32,
                tile=DEFAULT_TILE,
                perm_chunk=DEFAULT_PERM_CHUNK,
-               device=None,
-               logger=None):
+               device=None):
     """Yield (row_start, dist, idx) for each finished block of rows.
 
     coords: (M, N, 3). perms: (P, N) atom permutations applied to the first
@@ -143,8 +142,9 @@ def knn_stream(coords, perms, k, *,
     dist (rows, k) float and idx (rows, k) int32 are ascending NumPy arrays
     for rows row_start..row_start+rows-1, in order. If M < k, the tail of each
     row is (inf, -1). dtype float64 needs JAX x64 enabled. device: the device
-    to run on (default: the first of jax.devices()). logger: a Reporter,
-    logged once per finished block row with the pairs of the rows done so far.
+    to run on (default: the first of jax.devices()). To report progress,
+    wrap the stream with rmsd_map.rmsd.progress.track and count each block
+    with block_pairs.
     """
     dtype = _check_dtype(dtype)
     if kernel not in NORMS:
@@ -185,32 +185,26 @@ def knn_stream(coords, perms, k, *,
         fd[:, 0] = 0  # self sentinel (-1) -> 0
         return start, fd, fi
 
-    def done_pairs(rows):  # pairs (i, j), i < j, with i among the first `rows` rows
-        return rows * (M - 1) - rows * (rows - 1) // 2
-
-    def report(pending):
-        # Called once the block row's results are on the host, so the time
-        # is when it finished, not when its tiles were queued.
-        if logger:
-            I = pending[0]
-            logger.log(batches=I + 1, distances=done_pairs(min((I + 1) * b, M)))
-
     pending = None
     for I in range(nb):
         for J in range(I, nb):
             sd, si = step(sd, si, X, Xsq, valid, perms, np.int32(I), np.int32(J))
         if pending is not None:
-            out = finish(pending)  # previous block row, while this one computes
-            report(pending)
-            yield out
+            yield finish(pending)  # previous block row, while this one computes
         fd, fi = _block(sd, si, np.int32(I), b=b)
         fd.copy_to_host_async()
         fi.copy_to_host_async()
         pending = (I, fd, fi)
     if pending is not None:
-        out = finish(pending)
-        report(pending)
-        yield out
+        yield finish(pending)
+
+
+def block_pairs(M, start, n):
+    """Pairs (i, j), i < j, of M fragments whose i is in rows start..start+n-1.
+
+    The work a block of knn_stream stands for: sum of M - 1 - i over its rows.
+    """
+    return n * (M - 1 - start) - n * (n - 1) // 2
 
 
 def knn_arrays(coords, perms, k, **kwargs):

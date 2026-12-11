@@ -80,7 +80,6 @@ def test_distance_matrix_uses_rmsd_only_kernels(pairs, allow_improper, capsys):
     kernel = kabsch_rmsd_improp if allow_improper else kabsch_rmsd_proper
     D = np.zeros((M, M))
     for batch in pipelines.distance_matrix_stream(coords, perms, batch_size=37,
-                                                  report_spacing=1000,
                                                   allow_improper=allow_improper):
         assert set(batch) == {"i", "j", "RMSD"}  # no rotations computed or copied
         D[batch["i"], batch["j"]] = batch["RMSD"]
