@@ -125,24 +125,28 @@ def test_knn_output_matches_dense(tmp_path, monkeypatch, kernel):
     mat = ref["distances"]
     np.testing.assert_allclose(dist, np.sort(mat, axis=1), atol=1e-5)
     np.testing.assert_allclose(mat[np.arange(3)[:, None], idx], dist, atol=1e-5)
-    assert meta["columns"] == 3 and meta["kernel"] == kernel and meta["n_fragments"] == 3
+    assert meta["plan"]["columns"] == 3 and meta["kernel"] == kernel
+    assert meta["plan"]["n_fragments"] == 3
+    timing = meta["timing"]
+    assert timing["pairs"] == 3 and timing["wall_seconds"] >= timing["first_block_seconds"] >= 0
 
 
 def test_knn_manifest_records_effective_tiling(tmp_path, monkeypatch):
     # One symmetry-free fragment type: P is small, so a chunk of 8 becomes P.
     meta = run_knn(tmp_path, monkeypatch, tmp_path / "eff", "--perm-chunk", "8",
                    "--tile-size", "4096")["meta"]
-    assert meta["perm_chunk_requested"] == 8 and meta["tile_size_requested"] == 4096
-    assert meta["perm_chunk"] == min(8, meta["n_perms"])
-    assert meta["tile_size"] == 8  # 3 fragments need one tile of 8
-    assert 0 < meta["tile_memory_estimate_bytes"] <= meta["tile_memory_budget_bytes"]
+    plan = meta["plan"]
+    assert plan["perm_chunk_requested"] == 8 and plan["tile_requested"] == 4096
+    assert plan["perm_chunk"] == min(8, plan["n_perms"])
+    assert plan["tile"] == 8 and plan["padded_fragments"] == 8  # 3 fragments, one tile of 8
+    assert 0 < plan["tile_bytes"] <= plan["tile_memory_budget"]
 
 
 def test_knn_failed_rerun_keeps_previous_result(tmp_path, monkeypatch):
     out = tmp_path / "keep"
     first = run_knn(tmp_path, monkeypatch, out)
     manifest = (tmp_path / "keep.knn.json").read_bytes()
-    files_before = sorted(p.name for p in tmp_path.iterdir())
+    files_before = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
 
     real_stream = knn.knn_stream
 
@@ -154,7 +158,8 @@ def test_knn_failed_rerun_keeps_previous_result(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="device lost"):
         run_knn(tmp_path, monkeypatch, out)
     assert (tmp_path / "keep.knn.json").read_bytes() == manifest
-    assert sorted(p.name for p in tmp_path.iterdir()) == files_before  # partial files removed
+    # The failed run's folder is gone.
+    assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) == files_before
     again = knn_io.load_knn(out)
     np.testing.assert_array_equal(again["idx"], first["idx"])
     np.testing.assert_array_equal(again["dist"], first["dist"])
@@ -164,8 +169,8 @@ def test_knn_reruns_keep_current_and_previous_generation(tmp_path, monkeypatch):
     out = tmp_path / "re"
     metas = [run_knn(tmp_path, monkeypatch, out)["meta"] for _ in range(3)]
     assert len({m["run_id"] for m in metas}) == 3
-    npys = sorted(p.name for p in tmp_path.glob("re.knn-*.npy"))
-    assert npys == sorted([*metas[1]["files"].values(), *metas[2]["files"].values()])
+    folders = sorted(p.name for p in (tmp_path / "re.knn.d").iterdir())
+    assert folders == sorted(m["generation"].split("/")[1] for m in metas[1:])
 
 
 @pytest.mark.parametrize("option", ["--tile-size", "--perm-chunk", "--knn", "--tile-memory"])

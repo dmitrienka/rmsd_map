@@ -27,6 +27,7 @@ The triangular scheme assumes d(i, j) = d(j, i), which holds when the
 permutations form a group (e.g. all automorphisms of the fragment).
 """
 
+import dataclasses
 import functools
 
 import jax
@@ -146,14 +147,12 @@ def tile_memory(b, pc, k, n_atoms, itemsize):
 
 def plan_tiles(M, P, k, n_atoms, itemsize, tile=DEFAULT_TILE,
                perm_chunk=DEFAULT_PERM_CHUNK, memory=DEFAULT_TILE_MEMORY):
-    """Effective (tile edge b, permutation chunk pc) for a run.
+    """Effective (tile edge b, permutation chunk pc) for a run; see plan_knn.
 
     b is at most `tile` (and no larger than M needs), pc at most
     `perm_chunk` and P. b is halved until a chunk of one permutation fits
     in `memory` bytes by tile_memory, then pc is the largest that fits.
-    Raises ValueError if not even b = pc = 1 fits. Deterministic, and
-    plan_tiles(..., tile=b, perm_chunk=pc) returns (b, pc) again, so a
-    caller can record the plan knn_stream will use.
+    Raises ValueError if not even b = pc = 1 fits.
     """
     if tile < 1 or perm_chunk < 1:
         raise ValueError("tile and perm_chunk must be positive")
@@ -172,48 +171,106 @@ def plan_tiles(M, P, k, n_atoms, itemsize, tile=DEFAULT_TILE,
     return b, pc
 
 
-def knn_stream(coords, perms, k, *,
+@dataclasses.dataclass(frozen=True)
+class KnnPlan:
+    """Everything a kNN run's shape and memory depend on, computed once.
+
+    knn_stream executes exactly this plan; callers print it and record it.
+    """
+    n_fragments: int
+    n_atoms: int
+    n_perms: int
+    columns: int  # k, self included
+    dtype: str
+    tile: int  # effective tile edge b
+    perm_chunk: int  # effective permutations per matrix product
+    n_blocks: int  # nb = ceil(M / b)
+    padded_fragments: int  # Mp = nb * b, rows of the device state
+    padded_perms: int  # P rounded up to a multiple of perm_chunk
+    tile_bytes: int  # estimated temporaries of one tile step
+    state_bytes: int  # (Mp, k) distances + indices on the device
+    tile_requested: int
+    perm_chunk_requested: int
+    tile_memory_budget: int
+
+    @property
+    def n_tiles(self):
+        return self.n_blocks * (self.n_blocks + 1) // 2
+
+    @property
+    def n_pairs(self):
+        return self.n_fragments * (self.n_fragments - 1) // 2
+
+    def as_dict(self):
+        return {**dataclasses.asdict(self), "n_tiles": self.n_tiles, "n_pairs": self.n_pairs}
+
+    def describe(self):
+        GiB = 2**30
+        return (f"{self.n_blocks} block(s) of {self.tile} fragments ({self.n_tiles} tiles), "
+                f"{self.perm_chunk} of {self.n_perms} permutation(s) per product; "
+                f"~{self.tile_bytes / GiB:.2f} GiB temporaries per tile "
+                f"(budget {self.tile_memory_budget / GiB:.2f}) "
+                f"+ {self.state_bytes / GiB:.2f} GiB neighbour state")
+
+
+def plan_knn(n_fragments, n_atoms, n_perms, k, dtype=np.float32, *, tile=DEFAULT_TILE,
+             perm_chunk=DEFAULT_PERM_CHUNK, tile_memory_budget=DEFAULT_TILE_MEMORY):
+    """The KnnPlan for a run; see plan_tiles for how tile and chunk are chosen.
+
+    tile, perm_chunk: upper bounds for the tile edge and the permutations
+    per matrix product. tile_memory_budget: bytes of temporaries one tile
+    step may use (tile_memory estimates them); the state comes on top.
+    dtype float64 needs JAX x64 enabled.
+    """
+    dtype = _check_dtype(dtype)
+    if n_fragments < 1:
+        raise ValueError("need at least one fragment")
+    if k < 1:
+        raise ValueError("k must be positive")
+    b, pc = plan_tiles(n_fragments, n_perms, k, n_atoms, dtype.itemsize,
+                       tile, perm_chunk, tile_memory_budget)
+    nb = -(-n_fragments // b)
+    return KnnPlan(
+        n_fragments=n_fragments, n_atoms=n_atoms, n_perms=n_perms, columns=k,
+        dtype=dtype.name, tile=b, perm_chunk=pc, n_blocks=nb, padded_fragments=nb * b,
+        padded_perms=-(-n_perms // pc) * pc,
+        tile_bytes=tile_memory(b, pc, k, n_atoms, dtype.itemsize),
+        state_bytes=nb * b * k * (dtype.itemsize + 4),
+        tile_requested=tile, perm_chunk_requested=perm_chunk,
+        tile_memory_budget=int(tile_memory_budget))
+
+
+def knn_stream(coords, perms, plan, *,
                allow_improper=True,
                kernel="eigen",
-               dtype=np.float32,
-               tile=DEFAULT_TILE,
-               perm_chunk=DEFAULT_PERM_CHUNK,
-               tile_memory_budget=DEFAULT_TILE_MEMORY,
                device=None):
     """Yield (row_start, dist, idx) for each finished block of rows.
 
     coords: (M, N, 3). perms: (P, N) atom permutations applied to the first
-    fragment of each pair; should form a group. k: number of columns kept
-    per row, self included (in column 0, distance 0).
+    fragment of each pair; should form a group. plan: plan_knn(M, N, P, k,
+    dtype, ...); the run uses exactly its tile, chunk, padding and dtype.
 
     dist (rows, k) float and idx (rows, k) int32 are ascending NumPy arrays
-    for rows row_start..row_start+rows-1, in order. If M < k, the tail of each
-    row is (inf, -1). dtype float64 needs JAX x64 enabled. device: the device
-    to run on (default: the first of jax.devices()).
+    for rows row_start..row_start+rows-1, in order, self in column 0 at
+    distance 0. If M < k, the tail of each row is (inf, -1). device: the
+    device to run on (default: the first of jax.devices()).
 
-    tile, perm_chunk: upper bounds for the tile edge and the permutations
-    per matrix product; tile_memory_budget: bytes of temporaries one tile
-    step may use. The values used are plan_tiles(...) of these; see
-    tile_memory for the estimate. The (Mp, k) state comes on top.
-
-    To report progress,
-    wrap the stream with rmsd_map.rmsd.progress.track and count each block
-    with block_pairs.
+    To report progress, wrap the stream with rmsd_map.rmsd.progress.track
+    and count each block with block_pairs.
     """
-    dtype = _check_dtype(dtype)
     if kernel not in NORMS:
         raise ValueError(f"kernel must be one of {list(NORMS)}, not {kernel!r}")
-    if k < 1:
-        raise ValueError("k must be positive")
+    dtype = _check_dtype(plan.dtype)
     coords = np.asarray(coords, dtype=dtype)
-    M, N, _ = coords.shape
     perms = np.asarray(perms, dtype=np.int32)
+    M, N, _ = coords.shape
     P = perms.shape[0]
-    b, PC = plan_tiles(M, P, k, N, dtype.itemsize, tile, perm_chunk, tile_memory_budget)
-    nb = -(-M // b)
-    Mp = nb * b
+    if (M, N, P) != (plan.n_fragments, plan.n_atoms, plan.n_perms):
+        raise ValueError(f"plan is for {plan.n_fragments} fragments, {plan.n_atoms} atoms, "
+                         f"{plan.n_perms} permutations; got {M}, {N}, {P}")
+    k, b, PC = plan.columns, plan.tile, plan.perm_chunk
+    nb, Mp, Pp = plan.n_blocks, plan.padded_fragments, plan.padded_perms
     # Pad P to a multiple of PC by repeating permutation 0 (max is idempotent).
-    Pp = -(-P // PC) * PC
     perms = np.concatenate([perms, np.repeat(perms[:1], Pp - P, axis=0)])
     perms = perms.reshape(Pp // PC, PC, N)
 
@@ -260,13 +317,20 @@ def block_pairs(M, start, n):
     return n * (M - 1 - start) - n * (n - 1) // 2
 
 
-def knn_arrays(coords, perms, k, **kwargs):
-    """The whole kNN lists as NumPy arrays (dist (M, k), idx (M, k)); see knn_stream."""
-    M = len(coords)
-    dtype = np.dtype(kwargs.get("dtype", np.float32))
-    dist = np.empty((M, k), dtype)
+def knn_arrays(coords, perms, k, *, dtype=np.float32, tile=DEFAULT_TILE,
+               perm_chunk=DEFAULT_PERM_CHUNK, tile_memory_budget=DEFAULT_TILE_MEMORY,
+               **kwargs):
+    """The whole kNN lists as NumPy arrays (dist (M, k), idx (M, k)).
+
+    Plans the run with plan_knn and runs knn_stream (kwargs: allow_improper,
+    kernel, device).
+    """
+    M, N, _ = np.shape(coords)
+    plan = plan_knn(M, N, len(perms), k, dtype, tile=tile, perm_chunk=perm_chunk,
+                    tile_memory_budget=tile_memory_budget)
+    dist = np.empty((M, k), plan.dtype)
     idx = np.empty((M, k), np.int32)
-    for start, d, i in knn_stream(coords, perms, k, **kwargs):
+    for start, d, i in knn_stream(coords, perms, plan, **kwargs):
         dist[start:start + len(d)] = d
         idx[start:start + len(i)] = i
     return dist, idx

@@ -69,7 +69,8 @@ def test_rows_final_when_streamed(ragged):
     mat = dense_matrix(X, PERMS3, kernel="eigen")
     expected = np.sort(mat, axis=1)[:, :k]
     starts = []
-    for start, dist, idx in knn.knn_stream(X, PERMS3, k, tile=64, perm_chunk=2):
+    plan = knn.plan_knn(M, 6, 3, k, tile=64, perm_chunk=2)
+    for start, dist, idx in knn.knn_stream(X, PERMS3, plan):
         rows = slice(start, start + len(dist))
         np.testing.assert_allclose(dist, expected[rows], atol=1e-5)
         np.testing.assert_array_equal(idx[:, 0], np.arange(M)[rows])
@@ -147,7 +148,7 @@ def test_norms_match_pipeline_kernels():
 def test_block_pairs_cover_all_pairs(ragged):
     M = len(ragged)
     counts = [knn.block_pairs(M, start, len(d))
-              for start, d, _ in knn.knn_stream(ragged, PERMS3, 4, tile=64)]
+              for start, d, _ in knn.knn_stream(ragged, PERMS3, knn.plan_knn(M, 6, 3, 4, tile=64))]
     starts = range(0, M, 64)
     assert counts == [sum(M - 1 - r for r in range(s, min(s + 64, M))) for s in starts]
     assert sum(counts) == M * (M - 1) // 2
@@ -195,13 +196,35 @@ def test_tile_one_matches_dense(ragged):
     np.testing.assert_array_equal(idx[:, 0], np.arange(40))
 
 
-def test_plan_is_idempotent():
-    """The CLI records plan_tiles(...); knn_stream recomputes the same plan."""
-    for args in [(25_235, 2, 201, 4, 8), (437, 3, 20, 6, 4), (100_000, 12, 577, 40, 4),
-                 (10_000, 4, 64, 4000, 4)]:
-        for memory in (3 * 2**20, 2**28, knn.DEFAULT_TILE_MEMORY):
-            b, pc = knn.plan_tiles(*args, memory=memory)
-            assert knn.plan_tiles(*args, tile=b, perm_chunk=pc, memory=memory) == (b, pc)
+def test_plan_describes_what_runs():
+    """The state is allocated for the padded fragment count the plan reports."""
+    plan = knn.plan_knn(2049, 8, 2, 201, tile=2048)
+    assert (plan.tile, plan.n_blocks, plan.padded_fragments) == (2048, 2, 4096)
+    assert plan.state_bytes == 4096 * 201 * 8
+    assert plan.n_tiles == 3 and plan.n_pairs == 2049 * 2048 // 2
+    assert plan.tile_bytes == knn.tile_memory(2048, plan.perm_chunk, 201, 8, 4)
+    assert plan.as_dict()["padded_fragments"] == 4096
+    with jax.enable_x64(True):
+        assert knn.plan_knn(10, 4, 1, 3, np.float64).state_bytes == 16 * 3 * 12
+    assert knn.plan_knn(10, 4, 3, 3, perm_chunk=2).padded_perms == 4
+
+
+def test_stream_runs_the_given_plan(ragged, monkeypatch):
+    plan = knn.plan_knn(len(ragged), 6, 3, 5, tile=64, perm_chunk=2)
+    seen = []
+    real = knn._tri_step
+
+    def spy(sd, si, X, *args, b, **kwargs):
+        seen.append((sd.shape, X.shape, args[2].shape, b))
+        return real(sd, si, X, *args, b=b, **kwargs)
+
+    monkeypatch.setattr(knn, "_tri_step", spy)
+    list(knn.knn_stream(ragged, PERMS3, plan))
+    assert len(seen) == plan.n_tiles
+    assert set(seen) == {((plan.padded_fragments, 5), (plan.padded_fragments, 6, 3),
+                          (2, 2, 6), plan.tile)}
+    with pytest.raises(ValueError, match="plan is for"):
+        next(knn.knn_stream(ragged[:10], PERMS3, plan))
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])

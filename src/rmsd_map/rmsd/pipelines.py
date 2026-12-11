@@ -5,7 +5,7 @@ import numpy as np
 import polars as pl
 from rmsd_map.mol_io.fragment import Fragment
 from rmsd_map.rmsd.kabsch_jax import calculate_pairs, kabsch_full_proper, kabsch_full_improp, kabsch_rmsd_improp, kabsch_rmsd_proper
-from rmsd_map.rmsd.progress import Reporter, track
+from rmsd_map.rmsd.progress import progress_bar, track
 from rmsd_map.rmsd.eigen_jax import eigen_rmsd_improp, eigen_rmsd_proper, eigen_rmsd_improp_simple, eigen_rmsd_proper_simple
 
 # RMSD-only kernels for distance matrices: name -> {allow_improper: kernel}.
@@ -59,8 +59,8 @@ def distance_matrix_fragments(fragments, batch_size, report_interval = None, all
                               kernel = "svd", dtype = np.float32, devices = None):
     """Dense M x M RMSD matrix and a DataFrame of all pairs.
 
-    report_interval: print progress at most every this many seconds
-    (None: no progress output).
+    report_interval: show progress (tqdm, on stderr) redrawn at most every
+    this many seconds (None: no progress output).
     """
     NFrags = len(fragments)
     names = np.array([a.id for a in fragments])
@@ -71,21 +71,19 @@ def distance_matrix_fragments(fragments, batch_size, report_interval = None, all
     stream = distance_matrix_stream(coords_np, perms, batch_size,
                                     allow_improper=allow_improper, kernel=kernel,
                                     dtype=dtype, devices=devices)
-    reporter = (None if report_interval is None
-                else Reporter(NFrags * (NFrags - 1) // 2, report_interval))
-    for batch in track(stream, reporter, lambda b: len(b["i"])):
-       i = batch["i"]
-       j = batch["j"]
-       rmsd  = batch["RMSD"]
-       mat[i, j] = rmsd
-       mat[j, i] = rmsd
-       df =  pl.DataFrame(
-           {
-               'ID_A': names[i],
-               'ID_B': names[j],
-               'Dist': rmsd
-           })
-       dfs.append(df)
+    bar = (None if report_interval is None
+           else progress_bar(NFrags * (NFrags - 1) // 2, report_interval))
+    try:
+        for batch in track(stream, bar, lambda b: len(b["i"])):
+            i = batch["i"]
+            j = batch["j"]
+            rmsd = batch["RMSD"]
+            mat[i, j] = rmsd
+            mat[j, i] = rmsd
+            dfs.append(pl.DataFrame({'ID_A': names[i], 'ID_B': names[j], 'Dist': rmsd}))
+    finally:
+        if bar is not None:
+            bar.close()
     df = pl.concat(dfs, how="vertical")
     return (mat, df)
 

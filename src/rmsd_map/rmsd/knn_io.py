@@ -1,34 +1,40 @@
 #!/usr/bin/env python3
-"""On-disk kNN results: per-run array files and an atomically replaced manifest.
+"""On-disk kNN results: one folder per run and an atomically replaced manifest.
 
-A run with output prefix DIR/NAME writes DIR/NAME.knn-RUNID.{dist,idx,names}.npy,
-fresh files that no earlier run uses, and only once they are complete and
-flushed replaces the manifest DIR/NAME.knn.json (written to a temporary
-file, then os.replace). So the manifest always describes one complete run.
+For output prefix DIR/NAME:
 
-* A run that fails before publishing removes its own files; the previous
-  manifest and arrays stay as they were. If it is interrupted after the
-  manifest was replaced, its files are kept, since the manifest names them.
-* After publishing, the run deletes older generations of the same prefix,
-  keeping the one the replaced manifest named, so a reader that read the
-  old manifest a moment ago can still open its files. Only files named
-  NAME.knn-RUNID.*.npy in DIR are ever deleted, never files a manifest
-  merely points to.
-* One writer per prefix at a time.
+    DIR/NAME.knn.json                 manifest: the live run, its parameters and timing
+    DIR/NAME.knn.d/gen-RUNID/         one finished run: dist.npy, idx.npy, names.npy
+    DIR/NAME.knn.d/tmp-XXXXXXXX/      a run still being written (or one that crashed)
+
+A run writes into a fresh tmp- folder (tempfile.mkdtemp), renames it to
+gen-RUNID once its arrays are complete and flushed, and then replaces the
+manifest (written to a temporary file, then os.replace). So:
+
+* The manifest always names one complete run. A run that fails before
+  replacing it removes its own folder; the previous run stays as it was.
+  If it is interrupted after the manifest was replaced, its folder stays,
+  since the manifest names it.
+* After publishing, a run deletes the finished gen- folders of its own
+  NAME.knn.d except its own and the one the replaced manifest named, so a
+  reader that read the old manifest a moment ago can still open it.
+  tmp- folders are never deleted, so a run still being written is never
+  touched; a crashed run's tmp- folder is left for the user to remove.
 
 Read results through the manifest, with load_knn.
 """
 
 import json
 import os
-import re
 import secrets
+import shutil
+import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 
-_RUN_ID = r"\d{8}T\d{12}-[0-9a-f]{6}"
 _KINDS = ("dist", "idx", "names")
 
 
@@ -36,26 +42,13 @@ def manifest_path(prefix):
     return Path(f"{prefix}.knn.json")
 
 
-def _run_files(prefix, run_id):
-    prefix = Path(prefix)
-    return {kind: prefix.parent / f"{prefix.name}.knn-{run_id}.{kind}.npy" for kind in _KINDS}
+def generations_dir(prefix):
+    return Path(f"{prefix}.knn.d")
 
 
-def _own_generations(prefix):
-    """{run_id: [paths]} of this prefix's run files present on disk."""
-    prefix = Path(prefix)
-    pattern = re.compile(re.escape(prefix.name) + rf"\.knn-({_RUN_ID})\.(?:dist|idx|names)\.npy")
-    runs = {}
-    for entry in os.scandir(prefix.parent):
-        m = pattern.fullmatch(entry.name)
-        if m:
-            runs.setdefault(m.group(1), []).append(prefix.parent / entry.name)
-    return runs
-
-
-def _manifest_run_id(manifest):
+def _manifest_generation(manifest):
     try:
-        return json.loads(Path(manifest).read_text())["run_id"]
+        return json.loads(Path(manifest).read_text())["generation"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -65,14 +58,8 @@ def _fsync(path):
         os.fsync(f.fileno())
 
 
-def _remove(paths):
-    for p in paths:
-        try:
-            os.remove(p)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass  # e.g. still open on Windows; left for a later run
+def _now():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def write_knn_run(prefix, names, blocks, k, dtype, meta):
@@ -81,22 +68,28 @@ def write_knn_run(prefix, names, blocks, k, dtype, meta):
     names: (M,) fragment IDs. blocks: iterable of (row_start, dist, idx) as
     knn_stream yields them: contiguous, in order, each dist and idx of shape
     (rows, k). k: columns per row. meta: dict of run parameters, stored in
-    the manifest with the run id and file names. Any exception before the
-    manifest is replaced removes this run's files and re-raises, leaving
-    the previous run untouched.
+    the manifest with the generation, file names and timing (wall clock
+    from this call to the arrays being complete, and to the first block,
+    which includes compilation). Any exception before the manifest is
+    replaced removes this run's folder and re-raises.
     """
     prefix = Path(prefix)
     M = len(names)
-    run_id = f"{datetime.now():%Y%m%dT%H%M%S%f}-{secrets.token_hex(3)}"
-    paths = _run_files(prefix, run_id)
+    started_at, t0 = _now(), time.perf_counter()
+    first_block = None
+    gens = generations_dir(prefix)
+    gens.mkdir(parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix="tmp-", dir=gens))
     manifest = manifest_path(prefix)
-    tmp_manifest = manifest.with_name(f"{manifest.name}.tmp-{run_id}")
-    previous = _manifest_run_id(manifest)
+    tmp_manifest = manifest.with_name(f"{manifest.name}.{folder.name}")
+    generation = None
     try:
-        dist = np.lib.format.open_memmap(paths["dist"], mode="w+", dtype=dtype, shape=(M, k))
-        idx = np.lib.format.open_memmap(paths["idx"], mode="w+", dtype=np.int32, shape=(M, k))
+        dist = np.lib.format.open_memmap(folder / "dist.npy", mode="w+", dtype=dtype, shape=(M, k))
+        idx = np.lib.format.open_memmap(folder / "idx.npy", mode="w+", dtype=np.int32, shape=(M, k))
         filled = 0
         for start, d, i in blocks:
+            if first_block is None:
+                first_block = time.perf_counter() - t0
             n = len(d)
             if start != filled or n < 1 or filled + n > M:
                 raise RuntimeError(f"kNN block for rows {start}..{start + n - 1} does not "
@@ -112,24 +105,45 @@ def write_knn_run(prefix, names, blocks, k, dtype, meta):
         dist.flush()
         idx.flush()
         del dist, idx
-        np.save(paths["names"], np.asarray(names))
-        for p in paths.values():
-            _fsync(p)
-        files = {kind: p.name for kind, p in paths.items()}
-        tmp_manifest.write_text(json.dumps({**meta, "run_id": run_id, "files": files},
-                                           indent=2) + "\n")
+        np.save(folder / "names.npy", np.asarray(names))
+        for kind in _KINDS:
+            _fsync(folder / f"{kind}.npy")
+        wall = time.perf_counter() - t0
+        run_id = f"{datetime.now():%Y%m%dT%H%M%S}-{secrets.token_hex(3)}"
+        final = gens / f"gen-{run_id}"
+        os.rename(folder, final)
+        folder = final
+        generation = f"{gens.name}/{final.name}"
+        pairs = M * (M - 1) // 2
+        record = {
+            **meta,
+            "run_id": run_id,
+            "generation": generation,
+            "files": {kind: f"{generation}/{kind}.npy" for kind in _KINDS},
+            "timing": {
+                "started_at": started_at,
+                "finished_at": _now(),
+                "wall_seconds": round(wall, 3),
+                "first_block_seconds": None if first_block is None else round(first_block, 3),
+                "pairs": pairs,
+                "pairs_per_second": round(pairs / wall) if wall > 0 else None,
+            },
+        }
+        tmp_manifest.write_text(json.dumps(record, indent=2) + "\n")
         _fsync(tmp_manifest)
+        previous = _manifest_generation(manifest)
         os.replace(tmp_manifest, manifest)
     except BaseException:
-        _remove([tmp_manifest])
+        tmp_manifest.unlink(missing_ok=True)
         # An interrupt can land after os.replace succeeded: then the live
-        # manifest names this run and its files must stay.
-        if _manifest_run_id(manifest) != run_id:
-            _remove(paths.values())
+        # manifest names this run and its folder must stay.
+        if generation is None or _manifest_generation(manifest) != generation:
+            shutil.rmtree(folder, ignore_errors=True)
         raise
-    keep = {run_id, previous}
-    _remove([p for rid, ps in _own_generations(prefix).items()
-             if rid not in keep and rid < run_id for p in ps])
+    keep = {final.name, Path(previous).name if previous else None}
+    for entry in os.scandir(gens):
+        if entry.is_dir() and entry.name.startswith("gen-") and entry.name not in keep:
+            shutil.rmtree(entry.path, ignore_errors=True)
     return manifest
 
 
@@ -155,5 +169,5 @@ def load_knn(prefix_or_manifest, mmap_mode="r", attempts=3):
                 "meta": meta,
             }
         except FileNotFoundError:
-            if attempt + 1 == attempts or _manifest_run_id(path) == meta.get("run_id"):
+            if attempt + 1 == attempts or _manifest_generation(path) == meta.get("generation"):
                 raise

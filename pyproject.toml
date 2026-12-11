@@ -27,6 +27,7 @@ dependencies = [
   "matplotlib",
   "datashader",
   "pyarrow",
+  "tqdm",
   "py3Dmol"
 ]
 
