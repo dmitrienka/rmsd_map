@@ -246,3 +246,12 @@ def test_tile_memory_estimate_covers_xla(kernel, dtype, b, pc, k, n_atoms):
         pytest.skip("no memory analysis on this backend")
     itemsize = np.dtype(dtype).itemsize
     assert analysis.temp_size_in_bytes <= knn.tile_memory(b, pc, k, n_atoms, itemsize)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, 1e39])
+def test_rejects_non_finite_coordinates(ragged, bad):
+    X = ragged[:20].astype(np.float64)
+    X[7, 2, 1] = bad  # 1e39 overflows float32
+    plan = knn.plan_knn(20, 6, 3, 4)
+    with pytest.raises(ValueError, match=r"non-finite coordinates.*\[7\]"):
+        next(knn.knn_stream(X, PERMS3, plan))

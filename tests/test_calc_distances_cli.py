@@ -165,12 +165,12 @@ def test_knn_failed_rerun_keeps_previous_result(tmp_path, monkeypatch):
     np.testing.assert_array_equal(again["dist"], first["dist"])
 
 
-def test_knn_reruns_keep_current_and_previous_generation(tmp_path, monkeypatch):
+def test_knn_reruns_publish_new_runs_and_keep_old_ones(tmp_path, monkeypatch):
     out = tmp_path / "re"
     metas = [run_knn(tmp_path, monkeypatch, out)["meta"] for _ in range(3)]
-    assert len({m["run_id"] for m in metas}) == 3
+    assert len({m["generation"] for m in metas}) == 3
     folders = sorted(p.name for p in (tmp_path / "re.knn.d").iterdir())
-    assert folders == sorted(m["generation"].split("/")[1] for m in metas[1:])
+    assert folders == sorted(m["generation"].split("/")[1] for m in metas)  # all kept
 
 
 @pytest.mark.parametrize("option", ["--tile-size", "--perm-chunk", "--knn", "--tile-memory"])

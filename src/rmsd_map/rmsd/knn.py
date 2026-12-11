@@ -253,7 +253,8 @@ def knn_stream(coords, perms, plan, *,
     dist (rows, k) float and idx (rows, k) int32 are ascending NumPy arrays
     for rows row_start..row_start+rows-1, in order, self in column 0 at
     distance 0. If M < k, the tail of each row is (inf, -1). device: the
-    device to run on (default: the first of jax.devices()).
+    device to run on (default: the first of jax.devices()). Raises
+    ValueError if any coordinate is not finite.
 
     To report progress, wrap the stream with rmsd_map.rmsd.progress.track
     and count each block with block_pairs.
@@ -261,7 +262,14 @@ def knn_stream(coords, perms, plan, *,
     if kernel not in NORMS:
         raise ValueError(f"kernel must be one of {list(NORMS)}, not {kernel!r}")
     dtype = _check_dtype(plan.dtype)
-    coords = np.asarray(coords, dtype=dtype)
+    with np.errstate(over="ignore"):  # overflow to inf is reported just below
+        coords = np.asarray(coords, dtype=dtype)
+    bad = np.flatnonzero(~np.isfinite(coords).all(axis=(1, 2)))
+    if bad.size:
+        # NaN distances would sort unpredictably in top_k and silently
+        # corrupt neighbour lists (also catches f64 overflowing f32).
+        raise ValueError(f"{bad.size} fragment(s) have non-finite coordinates in {dtype.name}, "
+                         f"e.g. rows {bad[:5].tolist()}")
     perms = np.asarray(perms, dtype=np.int32)
     M, N, _ = coords.shape
     P = perms.shape[0]

@@ -126,7 +126,8 @@ def main():
                              'name arrays to a new folder under OUTPUT.knn.d/ and points '
                              'OUTPUT.knn.json (plan, timing) at it; read with '
                              'rmsd_map.rmsd.knn_io.load_knn. A failed run leaves the previous one in '
-                             'place. Runs on one device. rmsd-map-umaps still needs the '
+                             'place; old runs are kept until you delete them. Do not run two '
+                             'calculations with the same OUTPUT at once. Runs on one device. rmsd-map-umaps still needs the '
                              'dense output.')
     parser.add_argument('--tile-size', type=positive_int, default=knn.DEFAULT_TILE,
                         help=f'With --knn: largest tile edge in fragments (default: {knn.DEFAULT_TILE}); '
