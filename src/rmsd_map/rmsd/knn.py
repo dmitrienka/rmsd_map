@@ -143,7 +143,8 @@ def knn_stream(coords, perms, k, *,
     dist (rows, k) float and idx (rows, k) int32 are ascending NumPy arrays
     for rows row_start..row_start+rows-1, in order. If M < k, the tail of each
     row is (inf, -1). dtype float64 needs JAX x64 enabled. device: the device
-    to run on (default: the first of jax.devices()).
+    to run on (default: the first of jax.devices()). logger: a Reporter,
+    logged once per finished block row with the pairs of the rows done so far.
     """
     dtype = _check_dtype(dtype)
     if kernel not in NORMS:
@@ -184,22 +185,32 @@ def knn_stream(coords, perms, k, *,
         fd[:, 0] = 0  # self sentinel (-1) -> 0
         return start, fd, fi
 
+    def done_pairs(rows):  # pairs (i, j), i < j, with i among the first `rows` rows
+        return rows * (M - 1) - rows * (rows - 1) // 2
+
+    def report(pending):
+        # Called once the block row's results are on the host, so the time
+        # is when it finished, not when its tiles were queued.
+        if logger:
+            I = pending[0]
+            logger.log(batches=I + 1, distances=done_pairs(min((I + 1) * b, M)))
+
     pending = None
-    tiles = 0
     for I in range(nb):
         for J in range(I, nb):
             sd, si = step(sd, si, X, Xsq, valid, perms, np.int32(I), np.int32(J))
-            tiles += 1
-            if logger:
-                logger.log(batches=tiles, distances=min(tiles * b * b, M * (M - 1) // 2))
         if pending is not None:
-            yield finish(pending)  # previous block row, while this one computes
+            out = finish(pending)  # previous block row, while this one computes
+            report(pending)
+            yield out
         fd, fi = _block(sd, si, np.int32(I), b=b)
         fd.copy_to_host_async()
         fi.copy_to_host_async()
         pending = (I, fd, fi)
     if pending is not None:
-        yield finish(pending)
+        out = finish(pending)
+        report(pending)
+        yield out
 
 
 def knn_arrays(coords, perms, k, **kwargs):

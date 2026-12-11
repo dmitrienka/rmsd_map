@@ -60,7 +60,8 @@ def write_knn(args, fragments, perms, device, dtype):
     idx = np.lib.format.open_memmap(f"{out}.knn_idx.npy", mode="w+", dtype=np.int32, shape=(M, k))
     np.save(f"{out}.names.npy", np.array([f.id for f in fragments]))
     b = knn.tile_size(M, args.tile_size)
-    logger = Reporter(M * (M - 1) // 2, args.report_interval)
+    # One report per finished block row: there are only ceil(M / tile) of them.
+    logger = Reporter(M * (M - 1) // 2, 1)
     for start, d, i in knn.knn_stream(coords, perms, k,
                                       allow_improper=not args.proper_only,
                                       kernel=args.kernel, dtype=dtype, tile=args.tile_size,
@@ -104,7 +105,8 @@ def main():
     parser.add_argument('-b', '--batch-size', type=int, default=200000,
                         help='Batch size for calculations (default: 200000)')
     parser.add_argument('-r', '--report-interval', type=int, default=5,
-                        help='Progress reporting interval (default: 5)')
+                        help='Progress reporting interval in batches (default: 5); '
+                             'with --knn, every block row is reported')
     parser.add_argument('-k', '--kernel', choices=list(ppl.RMSD_KERNELS), default='svd',
                         help='RMSD kernel: svd (Kabsch), eigen (closed-form eigenvalues, '
                              'as accurate as svd and faster) or eigen-simple (sum of sqrt eigenvalues; '
