@@ -9,7 +9,7 @@ import polars as pl
 import pytest
 
 from rmsd_map.cli import calc_distances
-from rmsd_map.rmsd import pipelines
+from rmsd_map.rmsd import knn, knn_io, pipelines
 
 COR = """DAMWOH  **FRAG**        1
 C21          0.65694   1.49897   7.03071     1555042
@@ -104,26 +104,83 @@ def test_devices_out_of_range_rejected(tmp_path, monkeypatch, devices):
         run_cli(tmp_path, monkeypatch, "-d", devices)
 
 
+def run_knn(tmp_path, monkeypatch, out, *options):
+    cor = tmp_path / "in.cor"
+    if not cor.exists():
+        cor.write_text(COR)
+    monkeypatch.setattr(sys, "argv", ["rmsd-map-distances", str(cor), "-o", str(out),
+                                      "--knn", "2", *options])
+    calc_distances.main()
+    return knn_io.load_knn(out)
+
+
 @pytest.mark.parametrize("kernel", ["svd", "eigen"])
 def test_knn_output_matches_dense(tmp_path, monkeypatch, kernel):
-    import json
     ref, _ = run_cli(tmp_path, monkeypatch, "-k", kernel)
-    cor = tmp_path / "in.cor"
-    out = tmp_path / "knn"
-    monkeypatch.setattr(sys, "argv", ["rmsd-map-distances", str(cor), "-o", str(out),
-                                      "-k", kernel, "--knn", "2"])
-    calc_distances.main()
-    dist = np.load(f"{out}.knn_dist.npy")
-    idx = np.load(f"{out}.knn_idx.npy")
-    names = np.load(f"{out}.names.npy")
-    meta = json.loads((tmp_path / "knn.knn.json").read_text())
-    assert list(names) == list(ref["names"])
+    run = run_knn(tmp_path, monkeypatch, tmp_path / "knn", "-k", kernel)
+    dist, idx, meta = run["dist"], run["idx"], run["meta"]
+    assert list(run["names"]) == list(ref["names"])
     assert dist.shape == idx.shape == (3, 3)
     np.testing.assert_array_equal(idx[:, 0], np.arange(3))
     mat = ref["distances"]
     np.testing.assert_allclose(dist, np.sort(mat, axis=1), atol=1e-5)
     np.testing.assert_allclose(mat[np.arange(3)[:, None], idx], dist, atol=1e-5)
     assert meta["columns"] == 3 and meta["kernel"] == kernel and meta["n_fragments"] == 3
+
+
+def test_knn_manifest_records_effective_tiling(tmp_path, monkeypatch):
+    # One symmetry-free fragment type: P is small, so a chunk of 8 becomes P.
+    meta = run_knn(tmp_path, monkeypatch, tmp_path / "eff", "--perm-chunk", "8",
+                   "--tile-size", "4096")["meta"]
+    assert meta["perm_chunk_requested"] == 8 and meta["tile_size_requested"] == 4096
+    assert meta["perm_chunk"] == min(8, meta["n_perms"])
+    assert meta["tile_size"] == 8  # 3 fragments need one tile of 8
+    assert 0 < meta["tile_memory_estimate_bytes"] <= meta["tile_memory_budget_bytes"]
+
+
+def test_knn_failed_rerun_keeps_previous_result(tmp_path, monkeypatch):
+    out = tmp_path / "keep"
+    first = run_knn(tmp_path, monkeypatch, out)
+    manifest = (tmp_path / "keep.knn.json").read_bytes()
+    files_before = sorted(p.name for p in tmp_path.iterdir())
+
+    real_stream = knn.knn_stream
+
+    def failing_stream(*args, **kwargs):
+        yield next(real_stream(*args, **kwargs))
+        raise RuntimeError("device lost")
+
+    monkeypatch.setattr(knn, "knn_stream", failing_stream)
+    with pytest.raises(RuntimeError, match="device lost"):
+        run_knn(tmp_path, monkeypatch, out)
+    assert (tmp_path / "keep.knn.json").read_bytes() == manifest
+    assert sorted(p.name for p in tmp_path.iterdir()) == files_before  # partial files removed
+    again = knn_io.load_knn(out)
+    np.testing.assert_array_equal(again["idx"], first["idx"])
+    np.testing.assert_array_equal(again["dist"], first["dist"])
+
+
+def test_knn_successful_rerun_replaces_previous_files(tmp_path, monkeypatch):
+    out = tmp_path / "re"
+    first = run_knn(tmp_path, monkeypatch, out)["meta"]
+    second = run_knn(tmp_path, monkeypatch, out)["meta"]
+    assert first["run_id"] != second["run_id"]
+    npys = sorted(p.name for p in tmp_path.glob("re.knn-*.npy"))
+    assert npys == sorted(second["files"].values())  # old run's arrays deleted
+
+
+@pytest.mark.parametrize("option", ["--tile-size", "--perm-chunk", "--knn", "--tile-memory"])
+@pytest.mark.parametrize("value", ["0", "-4"])
+def test_knn_rejects_nonpositive_sizes(tmp_path, monkeypatch, capsys, option, value):
+    cor = tmp_path / "in.cor"
+    cor.write_text(COR)
+    argv = ["rmsd-map-distances", str(cor), "-o", str(tmp_path / "x")]
+    argv += [option, value] if option == "--knn" else ["--knn", "2", option, value]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit):
+        calc_distances.main()
+    assert option in capsys.readouterr().err
+    assert not list(tmp_path.glob("x*"))
 
 
 def test_knn_refuses_several_devices(tmp_path, monkeypatch):

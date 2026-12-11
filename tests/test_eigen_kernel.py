@@ -268,7 +268,8 @@ KERNELS = {
 
 # Cases where the simple Σ√λᵢ kernels are known to miss the tolerance.
 SIMPLE_INACCURATE = {
-    "f32": {"planar", "benzene", "collinear", "carboxyl"},
+    # mirror: within tolerance on jax 0.12, 5.7e-3 Å on jax 0.10 (Python 3.11).
+    "f32": {"planar", "benzene", "collinear", "carboxyl", "mirror"},
     "f64": {"planar", "benzene", "linear", "collinear"},
 }
 

@@ -9,7 +9,7 @@ description     = "Tools for RMSD distance matrices of molecular fragments"
 readme          = "README.md"
 license         = {text = "MIT"}
 authors         = [{name = "Artem Dmitrienko", email = "dmitrienka@gmail.com"}]
-requires-python = ">=3.12"  # nested same-quote f-strings (kabsch_jax.Reporter); jax>=0.11 needs 3.12
+requires-python = ">=3.11"  # jax>=0.8.0 needs 3.11; suite checked on 3.11 (jax 0.10.2) and 3.13 (jax 0.12.1)
 keywords        = ["rmsd", "crystallography", "chemistry", "molecules", "visualisation"]
 classifiers     = [
   "Programming Language :: Python :: 3",

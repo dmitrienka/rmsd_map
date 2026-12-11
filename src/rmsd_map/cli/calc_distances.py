@@ -4,14 +4,13 @@ from datetime import datetime
 import numpy as np
 import argparse
 import hashlib
-import json
 import os
 import jax
 from pathlib import Path
 
 from rmsd_map.mol_io.cor_reader import read_cor_file
 from rmsd_map.rmsd import pipelines as ppl
-from rmsd_map.rmsd import knn
+from rmsd_map.rmsd import knn, knn_io
 from rmsd_map.rmsd.progress import Reporter, track
 
 def now():
@@ -46,35 +45,49 @@ def package_version():
         return None
 
 
-def write_knn(args, fragments, perms, device, dtype):
-    """Stream the kNN lists into {output}.knn_dist.npy / .knn_idx.npy.
+def positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, not {text}")
+    return value
 
-    Rows are ascending, self in column 0 at distance 0; names go to
-    {output}.names.npy and the run parameters to {output}.knn.json.
+
+def positive_float(text):
+    value = float(text)
+    if not value > 0:
+        raise argparse.ArgumentTypeError(f"must be positive, not {text}")
+    return value
+
+
+def write_knn(args, fragments, perms, device, dtype):
+    """Run the kNN calculation and write it with knn_io.write_knn_run.
+
+    Rows are ascending, self in column 0 at distance 0. The arrays go to
+    fresh OUTPUT.knn-RUNID.*.npy files; OUTPUT.knn.json names them and is
+    replaced only when they are complete.
     """
     M = len(fragments)
     k = args.knn + 1  # self included
+    P = int(perms.shape[0])
+    budget = int(args.tile_memory * 2**30)
+    b, pc = knn.plan_tiles(M, P, k, np.dtype(dtype).itemsize,
+                           args.tile_size, args.perm_chunk, budget)
+    print(f"Tiles of {b} fragments, {pc} permutation(s) per product, "
+          f"~{knn.tile_memory(b, pc, k, np.dtype(dtype).itemsize) / 2**30:.2f} GiB temporaries per tile "
+          f"+ {M * k * (np.dtype(dtype).itemsize + 4) / 2**30:.2f} GiB neighbour state")
     coords = np.stack([f.coords for f in fragments], axis=0)
-    out = args.output
-    dist = np.lib.format.open_memmap(f"{out}.knn_dist.npy", mode="w+", dtype=dtype, shape=(M, k))
-    idx = np.lib.format.open_memmap(f"{out}.knn_idx.npy", mode="w+", dtype=np.int32, shape=(M, k))
-    np.save(f"{out}.names.npy", np.array([f.id for f in fragments]))
-    b = knn.tile_size(M, args.tile_size)
     stream = knn.knn_stream(coords, perms, k,
                             allow_improper=not args.proper_only,
                             kernel=args.kernel, dtype=dtype, tile=args.tile_size,
-                            perm_chunk=args.perm_chunk, device=device)
+                            perm_chunk=args.perm_chunk, tile_memory_budget=budget,
+                            device=device)
     reporter = Reporter(M * (M - 1) // 2, args.report_interval)
-    for start, d, i in track(stream, reporter, lambda c: knn.block_pairs(M, c[0], len(c[1]))):
-        dist[start:start + len(d)] = d
-        idx[start:start + len(i)] = i
-    dist.flush()
-    idx.flush()
+    blocks = track(stream, reporter, lambda c: knn.block_pairs(M, c[0], len(c[1])))
     meta = {
         "rmsd_map_version": package_version(),
         "n_fragments": M,
         "n_atoms": int(perms.shape[1]),
-        "n_perms": int(perms.shape[0]),
+        "n_perms": P,
         "perms_sha256": hashlib.sha256(np.ascontiguousarray(perms, dtype=np.int32).tobytes()).hexdigest(),
         "allow_improper": not args.proper_only,
         "kernel": args.kernel,
@@ -82,16 +95,19 @@ def write_knn(args, fragments, perms, device, dtype):
         "columns": k,
         "self_in_column_0": True,
         "tile_size": b,
-        "perm_chunk": args.perm_chunk,
+        "tile_size_requested": args.tile_size,
+        "perm_chunk": pc,
+        "perm_chunk_requested": args.perm_chunk,
+        "tile_memory_budget_bytes": budget,
+        "tile_memory_estimate_bytes": knn.tile_memory(b, pc, k, np.dtype(dtype).itemsize),
         "matmul_precision": "highest",
         "jax_version": jax.__version__,
         "platform": device.platform,
         "device": str(device),
-        "files": {"dist": f"{Path(out).name}.knn_dist.npy",
-                  "idx": f"{Path(out).name}.knn_idx.npy",
-                  "names": f"{Path(out).name}.names.npy"},
     }
-    Path(f"{out}.knn.json").write_text(json.dumps(meta, indent=2) + "\n")
+    names = np.array([f.id for f in fragments])
+    manifest = knn_io.write_knn_run(args.output, names, blocks, k, dtype, meta)
+    print(f"{now()}: Wrote {manifest}")
 
 
 def main():
@@ -116,23 +132,29 @@ def main():
     parser.add_argument('-d', '--devices', type=int, default=None,
                         help='Number of devices to split each batch over: CPU cores, or GPUs '
                              'when JAX runs on GPU (default: all)')
-    parser.add_argument('--knn', type=int, default=None, metavar='K',
+    parser.add_argument('--knn', type=positive_int, default=None, metavar='K',
                         help='Keep only the K nearest neighbours of each fragment instead of the '
-                             'dense matrix; writes OUTPUT.knn_dist.npy and OUTPUT.knn_idx.npy '
-                             '(K+1 columns, self first), OUTPUT.names.npy and OUTPUT.knn.json. '
-                             'Ask for a margin above the largest UMAP n_neighbors you will use. '
-                             'Runs on one device.')
-    parser.add_argument('--tile-size', type=int, default=knn.DEFAULT_TILE,
-                        help=f'With --knn: fragments per tile edge (default: {knn.DEFAULT_TILE})')
-    parser.add_argument('--perm-chunk', type=int, default=knn.DEFAULT_PERM_CHUNK,
-                        help=f'With --knn: permutations per matrix product '
-                             f'(default: {knn.DEFAULT_PERM_CHUNK})')
+                             'dense matrix. Writes OUTPUT.knn.json, which names this run\'s '
+                             'distance, index (K+1 columns, self first) and name arrays; read them '
+                             'with rmsd_map.rmsd.knn_io.load_knn. A failed run leaves the previous '
+                             'one in place. Runs on one device. rmsd-map-umaps still needs the '
+                             'dense output.')
+    parser.add_argument('--tile-size', type=positive_int, default=knn.DEFAULT_TILE,
+                        help=f'With --knn: largest tile edge in fragments (default: {knn.DEFAULT_TILE}); '
+                             'reduced to fit --tile-memory')
+    parser.add_argument('--perm-chunk', type=positive_int, default=knn.DEFAULT_PERM_CHUNK,
+                        help=f'With --knn: most permutations per matrix product '
+                             f'(default: {knn.DEFAULT_PERM_CHUNK}); reduced to fit --tile-memory')
+    parser.add_argument('--tile-memory', type=positive_float, default=knn.DEFAULT_TILE_MEMORY / 2**30,
+                        metavar='GIB',
+                        help=f'With --knn: GiB of temporaries one tile may use '
+                             f'(default: {knn.DEFAULT_TILE_MEMORY / 2**30:g}). About '
+                             '130 x tile² x perm-chunk bytes in f32, twice that in f64, plus the '
+                             'neighbour state of N x (K+1) x 8 (f32) or 12 (f64) bytes. Raise it on '
+                             'large GPUs for bigger tiles.')
     args = parser.parse_args()
-    if args.knn is not None:
-        if args.knn < 1:
-            parser.error("--knn must be positive")
-        if args.devices not in (None, 1):
-            parser.error("--knn runs on one device; drop --devices or use --devices 1")
+    if args.knn is not None and args.devices not in (None, 1):
+        parser.error("--knn runs on one device; drop --devices or use --devices 1")
     devices = select_devices(args.devices)
 
     print(f"{now()}: Reading and preparing data")

@@ -39,6 +39,7 @@ from rmsd_map.rmsd.pipelines import _check_dtype
 
 DEFAULT_TILE = 2048
 DEFAULT_PERM_CHUNK = 8
+DEFAULT_TILE_MEMORY = 2 * 2**30  # bytes of temporaries per tile step
 
 
 def _svd_norm(R, proper=False):
@@ -126,12 +127,46 @@ def tile_size(M, tile=DEFAULT_TILE):
     return max(8, min(tile, -(-M // 8) * 8))
 
 
+def tile_memory(b, pc, k, itemsize):
+    """Estimated bytes of temporaries for one tile step (state not included).
+
+    The (b, b, pc, 3, 3) covariance block and the norm kernel's temporaries,
+    ~3.1-3.6x the block in XLA's CPU memory analysis for the three kernels
+    (3.7 here), plus the merge buffers (b, k + b) of distances and indices.
+    Measured on CPU; GPU kernels (e.g. a batched SVD) may need more.
+    """
+    return int(3.7 * 9 * itemsize * b * b * pc + 4 * b * (k + b) * (itemsize + 4))
+
+
+def plan_tiles(M, P, k, itemsize, tile=DEFAULT_TILE, perm_chunk=DEFAULT_PERM_CHUNK,
+               memory=DEFAULT_TILE_MEMORY):
+    """Effective (tile edge b, permutation chunk pc) for a run.
+
+    b is at most `tile` (and no larger than M needs), pc at most `perm_chunk`
+    and P, and both are reduced until tile_memory(b, pc) fits in `memory`
+    bytes: pc first, then b (halved, down to 8). Deterministic, so the
+    caller can record what knn_stream will use.
+    """
+    if tile < 1 or perm_chunk < 1:
+        raise ValueError("tile and perm_chunk must be positive")
+    if memory <= 0:
+        raise ValueError("memory must be positive")
+    b = tile_size(M, tile)
+    while b > 8 and tile_memory(b, 1, k, itemsize) > memory:
+        b = max(8, (b // 2) // 8 * 8)
+    pc = max(1, min(perm_chunk, P, max_perm_chunk(b)))
+    while pc > 1 and tile_memory(b, pc, k, itemsize) > memory:
+        pc -= 1
+    return b, pc
+
+
 def knn_stream(coords, perms, k, *,
                allow_improper=True,
                kernel="eigen",
                dtype=np.float32,
                tile=DEFAULT_TILE,
                perm_chunk=DEFAULT_PERM_CHUNK,
+               tile_memory_budget=DEFAULT_TILE_MEMORY,
                device=None):
     """Yield (row_start, dist, idx) for each finished block of rows.
 
@@ -142,7 +177,14 @@ def knn_stream(coords, perms, k, *,
     dist (rows, k) float and idx (rows, k) int32 are ascending NumPy arrays
     for rows row_start..row_start+rows-1, in order. If M < k, the tail of each
     row is (inf, -1). dtype float64 needs JAX x64 enabled. device: the device
-    to run on (default: the first of jax.devices()). To report progress,
+    to run on (default: the first of jax.devices()).
+
+    tile, perm_chunk: upper bounds for the tile edge and the permutations
+    per matrix product; tile_memory_budget: bytes of temporaries one tile
+    step may use. The values used are plan_tiles(...) of these; see
+    tile_memory for the estimate. The (Mp, k) state comes on top.
+
+    To report progress,
     wrap the stream with rmsd_map.rmsd.progress.track and count each block
     with block_pairs.
     """
@@ -155,10 +197,9 @@ def knn_stream(coords, perms, k, *,
     M, N, _ = coords.shape
     perms = np.asarray(perms, dtype=np.int32)
     P = perms.shape[0]
-    b = tile_size(M, tile)
+    b, PC = plan_tiles(M, P, k, dtype.itemsize, tile, perm_chunk, tile_memory_budget)
     nb = -(-M // b)
     Mp = nb * b
-    PC = max(1, min(perm_chunk, P, max_perm_chunk(b)))
     # Pad P to a multiple of PC by repeating permutation 0 (max is idempotent).
     Pp = -(-P // PC) * PC
     perms = np.concatenate([perms, np.repeat(perms[:1], Pp - P, axis=0)])
