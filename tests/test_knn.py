@@ -157,38 +157,69 @@ def test_plan_tiles_fits_budget():
     GiB = 2**30
     # The defaults that used to need ~3.9 GiB (f32) / 7.7 GiB (f64) per tile.
     for itemsize in (4, 8):
-        b, pc = knn.plan_tiles(100_000, 8, 577, itemsize)
-        assert knn.tile_memory(b, pc, 577, itemsize) <= knn.DEFAULT_TILE_MEMORY
+        b, pc = knn.plan_tiles(100_000, 8, 577, 40, itemsize)
+        assert knn.tile_memory(b, pc, 577, 40, itemsize) <= knn.DEFAULT_TILE_MEMORY
         assert b == knn.DEFAULT_TILE and pc >= 1
-    assert knn.plan_tiles(100_000, 8, 577, 4, memory=16 * GiB) == (2048, 8)
-    # Too small for the largest tile: pc drops first, then b halves.
-    b, pc = knn.plan_tiles(100_000, 8, 64, 4, memory=GiB // 4)
-    assert (b, pc) == (1024, 1) or knn.tile_memory(b, pc + 1, 64, 4) > GiB // 4
-    assert knn.tile_memory(b, pc, 64, 4) <= GiB // 4
-    assert knn.plan_tiles(10, 3, 5, 4) == (16, 3)  # small M: one small tile
+    assert knn.plan_tiles(100_000, 8, 577, 40, 4, memory=16 * GiB) == (2048, 8)
+    # Too small for the largest tile: b halves until pc = 1 fits, then pc grows.
+    b, pc = knn.plan_tiles(100_000, 8, 64, 12, 4, memory=GiB // 4)
+    assert knn.tile_memory(b, pc, 64, 12, 4) <= GiB // 4
+    assert knn.tile_memory(2 * b, 1, 64, 12, 4) > GiB // 4
+    assert pc == 8 or knn.tile_memory(b, pc + 1, 64, 12, 4) > GiB // 4
+    assert knn.plan_tiles(10, 3, 5, 6, 4) == (16, 3)  # small M: one small tile
     for bad in ({"tile": 0}, {"perm_chunk": 0}, {"memory": 0}):
         with pytest.raises(ValueError):
-            knn.plan_tiles(100, 2, 5, 4, **bad)
+            knn.plan_tiles(100, 2, 5, 6, 4, **bad)
+
+
+def test_plan_tiles_respects_small_tiles_and_budgets():
+    # Explicit bounds below 8 are honoured, and the plan never exceeds the budget.
+    assert knn.plan_tiles(1000, 4, 31, 8, 4, tile=1) == (1, 4)
+    assert knn.plan_tiles(1000, 4, 31, 8, 4, tile=3)[0] == 3
+    need = knn.tile_memory(1, 1, 31, 8, 4)
+    assert knn.plan_tiles(1000, 4, 31, 8, 4, memory=need) == (1, 1)
+    with pytest.raises(ValueError, match="at least"):
+        knn.plan_tiles(1000, 4, 31, 8, 4, memory=need - 1)
+    # Many atoms: the atom-sized buffers shrink the tile.
+    few = knn.plan_tiles(10_000, 4, 64, 8, 4, memory=3 * 2**20)
+    many = knn.plan_tiles(10_000, 4, 64, 4000, 4, memory=3 * 2**20)
+    assert many[0] * many[1] < few[0] * few[1]
+    assert knn.tile_memory(*many, 64, 4000, 4) <= 3 * 2**20
+
+
+def test_tile_one_matches_dense(ragged):
+    X = ragged[:40]
+    dist, idx = knn.knn_arrays(X, PERMS3, 6, tile=1, perm_chunk=2)
+    mat = dense_matrix(X, PERMS3, kernel="eigen")
+    np.testing.assert_allclose(dist, np.sort(mat, axis=1)[:, :6], atol=1e-5)
+    np.testing.assert_array_equal(idx[:, 0], np.arange(40))
 
 
 def test_plan_is_idempotent():
     """The CLI records plan_tiles(...); knn_stream recomputes the same plan."""
-    for args in [(25_235, 2, 201, 8), (437, 3, 20, 4), (100_000, 12, 577, 4)]:
-        b, pc = knn.plan_tiles(*args)
-        assert knn.plan_tiles(*args, tile=b, perm_chunk=pc) == (b, pc)
+    for args in [(25_235, 2, 201, 4, 8), (437, 3, 20, 6, 4), (100_000, 12, 577, 40, 4),
+                 (10_000, 4, 64, 4000, 4)]:
+        for memory in (3 * 2**20, 2**28, knn.DEFAULT_TILE_MEMORY):
+            b, pc = knn.plan_tiles(*args, memory=memory)
+            assert knn.plan_tiles(*args, tile=b, perm_chunk=pc, memory=memory) == (b, pc)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("kernel", list(knn.NORMS))
-@pytest.mark.parametrize("b, pc, k, n_atoms", [(256, 1, 577, 40), (512, 4, 64, 8), (128, 8, 2000, 12)])
-def test_tile_memory_estimate_covers_xla(kernel, b, pc, k, n_atoms):
+@pytest.mark.parametrize("b, pc, k, n_atoms", [
+    (256, 1, 577, 40), (512, 4, 64, 8), (128, 8, 2000, 12),
+    (64, 4, 64, 4000), (32, 8, 10, 10_000), (1, 1, 31, 8), (8, 1, 31, 8)])
+def test_tile_memory_estimate_covers_xla(kernel, dtype, b, pc, k, n_atoms):
     """The estimate is at least what XLA's CPU memory analysis reports."""
     M = 2 * b
     sds = jax.ShapeDtypeStruct
-    compiled = knn._tri_step.lower(
-        sds((M, k), np.float32), sds((M, k), np.int32), sds((M, n_atoms, 3), np.float32),
-        sds((M,), np.float32), sds((M,), bool), sds((1, pc, n_atoms), np.int32),
-        sds((), np.int32), sds((), np.int32), b=b, kernel=kernel, proper=False).compile()
+    with jax.enable_x64(dtype == np.float64):
+        compiled = knn._tri_step.lower(
+            sds((M, k), dtype), sds((M, k), np.int32), sds((M, n_atoms, 3), dtype),
+            sds((M,), dtype), sds((M,), bool), sds((1, pc, n_atoms), np.int32),
+            sds((), np.int32), sds((), np.int32), b=b, kernel=kernel, proper=False).compile()
     analysis = compiled.memory_analysis()
     if analysis is None:
         pytest.skip("no memory analysis on this backend")
-    assert analysis.temp_size_in_bytes <= knn.tile_memory(b, pc, k, 4)
+    itemsize = np.dtype(dtype).itemsize
+    assert analysis.temp_size_in_bytes <= knn.tile_memory(b, pc, k, n_atoms, itemsize)

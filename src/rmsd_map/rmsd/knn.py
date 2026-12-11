@@ -123,39 +123,51 @@ def _block(sd, si, I, *, b):
 
 
 def tile_size(M, tile=DEFAULT_TILE):
-    """Tile edge for M fragments: `tile`, or less when M is smaller (multiple of 8)."""
-    return max(8, min(tile, -(-M // 8) * 8))
+    """Tile edge for M fragments: `tile`, or less when M is smaller (a multiple of 8)."""
+    return max(1, min(tile, -(-M // 8) * 8))
 
 
-def tile_memory(b, pc, k, itemsize):
+def tile_memory(b, pc, k, n_atoms, itemsize):
     """Estimated bytes of temporaries for one tile step (state not included).
 
-    The (b, b, pc, 3, 3) covariance block and the norm kernel's temporaries,
-    ~3.1-3.6x the block in XLA's CPU memory analysis for the three kernels
-    (3.7 here), plus the merge buffers (b, k + b) of distances and indices.
-    Measured on CPU; GPU kernels (e.g. a batched SVD) may need more.
+    * The (b, b, pc, 3, 3) covariance block and the norm kernel's
+      temporaries: 3.1-3.6x the block in XLA's CPU memory analysis for the
+      three kernels; 3.7x here.
+    * Atom-sized buffers: the permuted rows (b, pc, n_atoms, 3), their
+      transposed copy, and the column block (n_atoms, 3b); 1.5x here.
+    * The merge buffers (b, k + b) of distances and indices.
+    Measured on CPU (see tests/test_knn.py); GPU kernels may need more.
     """
-    return int(3.7 * 9 * itemsize * b * b * pc + 4 * b * (k + b) * (itemsize + 4))
+    covariance = 3.7 * 9 * itemsize * b * b * pc
+    atoms = 1.5 * 3 * itemsize * n_atoms * (b * pc + 2 * b)
+    merge = 4 * b * (k + b) * (itemsize + 4)
+    return int(covariance + atoms + merge) + 4096
 
 
-def plan_tiles(M, P, k, itemsize, tile=DEFAULT_TILE, perm_chunk=DEFAULT_PERM_CHUNK,
-               memory=DEFAULT_TILE_MEMORY):
+def plan_tiles(M, P, k, n_atoms, itemsize, tile=DEFAULT_TILE,
+               perm_chunk=DEFAULT_PERM_CHUNK, memory=DEFAULT_TILE_MEMORY):
     """Effective (tile edge b, permutation chunk pc) for a run.
 
-    b is at most `tile` (and no larger than M needs), pc at most `perm_chunk`
-    and P, and both are reduced until tile_memory(b, pc) fits in `memory`
-    bytes: pc first, then b (halved, down to 8). Deterministic, so the
-    caller can record what knn_stream will use.
+    b is at most `tile` (and no larger than M needs), pc at most
+    `perm_chunk` and P. b is halved until a chunk of one permutation fits
+    in `memory` bytes by tile_memory, then pc is the largest that fits.
+    Raises ValueError if not even b = pc = 1 fits. Deterministic, and
+    plan_tiles(..., tile=b, perm_chunk=pc) returns (b, pc) again, so a
+    caller can record the plan knn_stream will use.
     """
     if tile < 1 or perm_chunk < 1:
         raise ValueError("tile and perm_chunk must be positive")
     if memory <= 0:
         raise ValueError("memory must be positive")
+    need = tile_memory(1, 1, k, n_atoms, itemsize)
+    if need > memory:
+        raise ValueError(f"a tile needs at least {need} bytes of temporaries "
+                         f"({k} columns, {n_atoms} atoms); the budget is {memory}")
     b = tile_size(M, tile)
-    while b > 8 and tile_memory(b, 1, k, itemsize) > memory:
-        b = max(8, (b // 2) // 8 * 8)
+    while b > 1 and tile_memory(b, 1, k, n_atoms, itemsize) > memory:
+        b = max(1, b // 2)
     pc = max(1, min(perm_chunk, P, max_perm_chunk(b)))
-    while pc > 1 and tile_memory(b, pc, k, itemsize) > memory:
+    while pc > 1 and tile_memory(b, pc, k, n_atoms, itemsize) > memory:
         pc -= 1
     return b, pc
 
@@ -197,7 +209,7 @@ def knn_stream(coords, perms, k, *,
     M, N, _ = coords.shape
     perms = np.asarray(perms, dtype=np.int32)
     P = perms.shape[0]
-    b, PC = plan_tiles(M, P, k, dtype.itemsize, tile, perm_chunk, tile_memory_budget)
+    b, PC = plan_tiles(M, P, k, N, dtype.itemsize, tile, perm_chunk, tile_memory_budget)
     nb = -(-M // b)
     Mp = nb * b
     # Pad P to a multiple of PC by repeating permutation 0 (max is idempotent).

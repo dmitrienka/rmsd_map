@@ -160,13 +160,12 @@ def test_knn_failed_rerun_keeps_previous_result(tmp_path, monkeypatch):
     np.testing.assert_array_equal(again["dist"], first["dist"])
 
 
-def test_knn_successful_rerun_replaces_previous_files(tmp_path, monkeypatch):
+def test_knn_reruns_keep_current_and_previous_generation(tmp_path, monkeypatch):
     out = tmp_path / "re"
-    first = run_knn(tmp_path, monkeypatch, out)["meta"]
-    second = run_knn(tmp_path, monkeypatch, out)["meta"]
-    assert first["run_id"] != second["run_id"]
+    metas = [run_knn(tmp_path, monkeypatch, out)["meta"] for _ in range(3)]
+    assert len({m["run_id"] for m in metas}) == 3
     npys = sorted(p.name for p in tmp_path.glob("re.knn-*.npy"))
-    assert npys == sorted(second["files"].values())  # old run's arrays deleted
+    assert npys == sorted([*metas[1]["files"].values(), *metas[2]["files"].values()])
 
 
 @pytest.mark.parametrize("option", ["--tile-size", "--perm-chunk", "--knn", "--tile-memory"])
@@ -181,6 +180,12 @@ def test_knn_rejects_nonpositive_sizes(tmp_path, monkeypatch, capsys, option, va
         calc_distances.main()
     assert option in capsys.readouterr().err
     assert not list(tmp_path.glob("x*"))
+
+
+def test_knn_refuses_infeasible_tile_memory(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit, match="at least"):
+        run_knn(tmp_path, monkeypatch, tmp_path / "tiny", "--tile-memory", "1e-9")
+    assert not list(tmp_path.glob("tiny*"))
 
 
 def test_knn_refuses_several_devices(tmp_path, monkeypatch):

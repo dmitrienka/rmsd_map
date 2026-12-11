@@ -69,11 +69,15 @@ def write_knn(args, fragments, perms, device, dtype):
     M = len(fragments)
     k = args.knn + 1  # self included
     P = int(perms.shape[0])
+    N = int(perms.shape[1])
+    itemsize = np.dtype(dtype).itemsize
     budget = int(args.tile_memory * 2**30)
-    b, pc = knn.plan_tiles(M, P, k, np.dtype(dtype).itemsize,
-                           args.tile_size, args.perm_chunk, budget)
+    try:
+        b, pc = knn.plan_tiles(M, P, k, N, itemsize, args.tile_size, args.perm_chunk, budget)
+    except ValueError as e:
+        raise SystemExit(f"--tile-memory {args.tile_memory}: {e}") from None
     print(f"Tiles of {b} fragments, {pc} permutation(s) per product, "
-          f"~{knn.tile_memory(b, pc, k, np.dtype(dtype).itemsize) / 2**30:.2f} GiB temporaries per tile "
+          f"~{knn.tile_memory(b, pc, k, N, itemsize) / 2**30:.2f} GiB temporaries per tile "
           f"+ {M * k * (np.dtype(dtype).itemsize + 4) / 2**30:.2f} GiB neighbour state")
     coords = np.stack([f.coords for f in fragments], axis=0)
     stream = knn.knn_stream(coords, perms, k,
@@ -99,7 +103,7 @@ def write_knn(args, fragments, perms, device, dtype):
         "perm_chunk": pc,
         "perm_chunk_requested": args.perm_chunk,
         "tile_memory_budget_bytes": budget,
-        "tile_memory_estimate_bytes": knn.tile_memory(b, pc, k, np.dtype(dtype).itemsize),
+        "tile_memory_estimate_bytes": knn.tile_memory(b, pc, k, N, itemsize),
         "matmul_precision": "highest",
         "jax_version": jax.__version__,
         "platform": device.platform,
@@ -149,9 +153,10 @@ def main():
                         metavar='GIB',
                         help=f'With --knn: GiB of temporaries one tile may use '
                              f'(default: {knn.DEFAULT_TILE_MEMORY / 2**30:g}). About '
-                             '130 x tile² x perm-chunk bytes in f32, twice that in f64, plus the '
-                             'neighbour state of N x (K+1) x 8 (f32) or 12 (f64) bytes. Raise it on '
-                             'large GPUs for bigger tiles.')
+                             '130 x tile² x perm-chunk + 18 x atoms x tile x (perm-chunk + 2) bytes '
+                             'in f32, twice that in f64. The neighbour state of fragments x (K+1) x '
+                             '8 (f32) or 12 (f64) bytes comes on top. Raise it on large GPUs for '
+                             'bigger tiles; a budget too small for a 1-fragment tile is an error.')
     args = parser.parse_args()
     if args.knn is not None and args.devices not in (None, 1):
         parser.error("--knn runs on one device; drop --devices or use --devices 1")
