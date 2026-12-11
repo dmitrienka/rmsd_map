@@ -4,7 +4,8 @@ import jax.numpy as jnp
 import numpy as np
 import polars as pl
 from rmsd_map.mol_io.fragment import Fragment
-from rmsd_map.rmsd.kabsch_jax import calculate_pairs, kabsch_full_proper, kabsch_full_improp, kabsch_rmsd_improp, kabsch_rmsd_proper, Reporter
+from rmsd_map.rmsd.kabsch_jax import calculate_pairs, kabsch_full_proper, kabsch_full_improp, kabsch_rmsd_improp, kabsch_rmsd_proper
+from rmsd_map.rmsd.progress import progress_bar, track
 from rmsd_map.rmsd.eigen_jax import eigen_rmsd_improp, eigen_rmsd_proper, eigen_rmsd_improp_simple, eigen_rmsd_proper_simple
 
 # RMSD-only kernels for distance matrices: name -> {allow_improper: kernel}.
@@ -29,12 +30,15 @@ def _check_dtype(dtype):
 def distance_matrix_stream(coords,
                            perm,
                            batch_size,
-                           report_spacing,
+                           *,
                            allow_improper = True,
                            kernel = "svd",
                            dtype = np.float32,
                            devices = None):
     """Yield {"i", "j", "RMSD"} batches over all pairs i < j.
+
+    Each batch is yielded once its results are on the host; wrap the stream
+    with rmsd_map.rmsd.progress.track to report progress.
 
     kernel: a key of RMSD_KERNELS. dtype: float32 or float64; float64 needs
     JAX x64 enabled, e.g. `with jax.enable_x64(True):` around the iteration.
@@ -45,36 +49,36 @@ def distance_matrix_stream(coords,
     AB = jax.device_put(np.asarray(coords, dtype=dtype)) # AB: (M, N, 3)
     perm_d  = jax.device_put(perm)
     AB = AB - AB.mean(axis=1, keepdims=True)
-    M , N, _ = AB.shape
-    T = M * (M-1) // 2
+    M = AB.shape[0]
     pairs = triu_gen_batched_fast(M, 1, batch_size)
-    logger = Reporter(T, report_spacing)
-    for jax_dict in calculate_pairs(AB, perm_d, pairs, core, logger, devices):
+    for jax_dict in calculate_pairs(AB, perm_d, pairs, core, devices=devices):
         np_dict = {k:np.asarray(v) for k,v in jax_dict.items()}
         yield np_dict
 
-def distance_matrix_fragments(fragments, batch_size, report_spacing, allow_improper = True,
+def distance_matrix_fragments(fragments, batch_size, report_interval = None, allow_improper = True,
                               kernel = "svd", dtype = np.float32, devices = None):
+    """Dense M x M RMSD matrix and a DataFrame of all pairs.
+
+    report_interval: show progress (tqdm, on stderr) redrawn at most every
+    this many seconds (None: no progress output).
+    """
     NFrags = len(fragments)
     names = np.array([a.id for a in fragments])
     coords_np = np.stack([f.coords for f in fragments], axis=0)
     perms = fragments[0].perms()
     dfs = []
     mat = np.zeros((NFrags, NFrags), dtype=float)
-    for batch in distance_matrix_stream(coords_np, perms, batch_size, report_spacing,
-                                        allow_improper, kernel, dtype, devices):
-       i = batch["i"]
-       j = batch["j"]
-       rmsd  = batch["RMSD"]
-       mat[i, j] = rmsd
-       mat[j, i] = rmsd
-       df =  pl.DataFrame(
-           {
-               'ID_A': names[i],
-               'ID_B': names[j],
-               'Dist': rmsd
-           })
-       dfs.append(df)
+    stream = distance_matrix_stream(coords_np, perms, batch_size,
+                                    allow_improper=allow_improper, kernel=kernel,
+                                    dtype=dtype, devices=devices)
+    with progress_bar(NFrags * (NFrags - 1) // 2, report_interval) as bar:
+        for batch in track(stream, bar, lambda b: len(b["i"])):
+            i = batch["i"]
+            j = batch["j"]
+            rmsd = batch["RMSD"]
+            mat[i, j] = rmsd
+            mat[j, i] = rmsd
+            dfs.append(pl.DataFrame({'ID_A': names[i], 'ID_B': names[j], 'Dist': rmsd}))
     df = pl.concat(dfs, how="vertical")
     return (mat, df)
 

@@ -3,28 +3,8 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
-from datetime import datetime
 from functools import partial
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
-
-class Reporter:
-    def __init__(self, expected_total, report_spacing):
-        self.start_time = datetime.now()
-        self.spacing = report_spacing
-        self.total = expected_total
-        self.log_storage = [{"Time": self.start_time, "Time_relative": 0.0, "Batches": 0, "Distances": 0 }]
-
-    def log(self, batches, distances):
-        now = datetime.now()
-        time = now  - self.start_time
-        log_item = {"Time": now, "Time_relative": time.total_seconds(), "Batches": batches, "Distances": distances}
-        self.log_storage.append(log_item)
-        self.report()
-
-    def report(self):
-        log_item = self.log_storage[-1]
-        if log_item["Batches"] % self.spacing == 0:
-            print( f"{log_item["Time_relative"]}s: {log_item["Distances"]}/{self.total}")
 
 @jax.jit
 def kabsch_rmsd_improp(A, # (B, N, 3), B - batch size, N - number of atoms
@@ -150,7 +130,7 @@ def calculate_pairs(AB,
                     permutations,
                     batched_index_gen,
                     rmsd_kernel,
-                    logger = None,
+                    *,
                     devices = None):
     """Run rmsd_kernel on batches of index pairs (i, j); yield NumPy dicts.
 
@@ -159,6 +139,8 @@ def calculate_pairs(AB,
     This is the same on several CPU devices (see jax_num_cpu_devices) and on
     several GPUs. Batches are padded to a multiple of the device count with
     the pair (0, 0); the padding is cut off before results are yielded.
+    A batch is yielded once its results are on the host: count progress by
+    wrapping the stream with rmsd_map.rmsd.progress.track.
     """
     devices = jax.devices() if devices is None else list(devices)
     mesh = Mesh(np.array(devices), ("pairs",))
@@ -176,8 +158,6 @@ def calculate_pairs(AB,
         return {"i": i, "j": j, **{k: v[:n] for k, v in result.items()}}
 
     pending = None
-    batch_count = 0
-    dist_count = 0
     for i, j in batched_index_gen:
         i = np.asarray(i, dtype=np.int32)
         j = np.asarray(j, dtype=np.int32)
@@ -186,10 +166,6 @@ def calculate_pairs(AB,
         i_dev = jax.device_put(np.pad(i, (0, pad)), by_pair)
         j_dev = jax.device_put(np.pad(j, (0, pad)), by_pair)
         result = _gather_and_run(rmsd_kernel, AB, AB_terms, permutations, i_dev, j_dev)
-        batch_count += 1
-        dist_count += n
-        if logger:
-            logger.log(batches = batch_count, distances = dist_count)
         if pending is not None:
             yield finish(pending) # previous batch, while this one computes
         for v in result.values():

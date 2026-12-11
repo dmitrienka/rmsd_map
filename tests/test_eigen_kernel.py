@@ -273,6 +273,12 @@ SIMPLE_INACCURATE = {
 }
 
 
+# Only on older JAX: mirror reaches 5.7e-3 Å in f32 on jax 0.10 (the newest
+# release for Python 3.11) and stays within tolerance on jax >= 0.11.
+if tuple(int(v) for v in jax.__version__.split(".")[:2]) < (0, 11):
+    SIMPLE_INACCURATE["f32"] = SIMPLE_INACCURATE["f32"] | {"mirror"}
+
+
 def mark_known_inaccurate(request, precision, kind, kernel):
     if kernel.startswith("simple") and kind in SIMPLE_INACCURATE[precision]:
         request.applymarker(pytest.mark.xfail(
